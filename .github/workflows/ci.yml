@@ -1,0 +1,74 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  rust-workspace:
+    name: Build, Test & Lint (${{ matrix.os }})
+    strategy:
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Pure-quant dependency boundary guard
+        run: ./scripts/check-quant-boundaries.sh
+
+      - name: Test workspace (pure Rust + parallel)
+        run: cargo test --workspace --all-features --exclude quantlib-sys --exclude ql-parity-tests
+
+      - name: Test parity invariants (Rust-only)
+        run: cargo test -p ql-parity-tests -- --nocapture
+
+      - name: Clippy
+        run: cargo clippy --workspace --exclude quantlib-sys --exclude ql-parity-tests
+
+      - name: Docs check
+        run: cargo doc --workspace --no-deps --exclude quantlib-sys --exclude ql-parity-tests
+
+  quantlib-parity-oracle:
+    name: QuantLib C++ v1.38 Parity Oracle
+    runs-on: ubuntu-latest
+    env:
+      QUANTLIB_PREFIX: /opt/quantlib-1.38
+      QL_PARITY_REPORT_DIR: target/ql-parity
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Install build tools & Boost math headers
+        run: sudo apt-get update && sudo apt-get install -y cmake g++ libboost-math-dev
+
+      - name: Cache pre-baked QuantLib v1.38
+        id: ql-cache
+        uses: actions/cache@v4
+        with:
+          path: /opt/quantlib-1.38
+          key: quantlib-1.38-ubuntu-gcc-cpp17-v1
+
+      - name: Build QuantLib v1.38 on cache miss
+        if: steps.ql-cache.outputs.cache-hit != 'true'
+        run: sudo ./scripts/install-quantlib-1.38.sh
+
+      - name: Run 7-suite QuantLib C++ parity oracle
+        run: cargo test -p ql-parity-tests --features build-ql -- --nocapture
+
+      - name: Upload QuantLib parity scorecard
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ql-parity-scorecard
+          path: target/ql-parity/

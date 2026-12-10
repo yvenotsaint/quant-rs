@@ -1,0 +1,28 @@
+[package]
+name = "ql-parity-tests"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[lib]
+path = "src/lib.rs"
+
+[features]
+default = []
+build-ql = ["quantlib-sys/build-ql"]
+
+[dependencies]
+quantlib-sys      = { workspace = true }
+pe-conventions    = { workspace = true }
+quant-curves      = { workspace = true }
+quant-surfaces    = { workspace = true }
+quant-market      = { workspace = true }
+quant-models      = { workspace = true }
+quant-credit      = { workspace = true }
+quant-instruments = { workspace = true }
+quant-engines     = { workspace = true }
+chrono            = { workspace = true }
+serde             = { workspace = true }
+serde_json        = { workspace = true }

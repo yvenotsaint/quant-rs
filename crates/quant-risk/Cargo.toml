@@ -1,0 +1,16 @@
+[package]
+name = "quant-risk"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lib]
+path = "src/lib.rs"
+
+[dependencies]
+quant-curves = { path = "../quant-curves" }
+quant-surfaces = { path = "../quant-surfaces" }
+serde = { workspace = true }
+thiserror = { workspace = true }
+rust_decimal = { workspace = true }

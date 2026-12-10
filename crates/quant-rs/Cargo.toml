@@ -1,0 +1,36 @@
+[package]
+name = "quant-rs"
+description = "Pure-Rust, lock-free quantitative finance library inspired by QuantLib."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[lib]
+path = "src/lib.rs"
+
+[features]
+default  = ["parallel"]
+parallel = ["quant-market/parallel"]
+
+[dependencies]
+pe-conventions     = { workspace = true }
+quant-math         = { workspace = true }
+quant-calib        = { workspace = true }
+quant-curves       = { workspace = true }
+quant-surfaces     = { workspace = true }
+quant-credit       = { workspace = true }
+quant-market       = { workspace = true }
+quant-models       = { workspace = true }
+quant-rates-models = { workspace = true }
+quant-mc           = { workspace = true }
+quant-pde          = { workspace = true }
+payoff-dsl         = { workspace = true }
+quant-payoffs      = { workspace = true }
+quant-instruments  = { workspace = true }
+quant-engines      = { workspace = true }
+quant-risk         = { workspace = true }

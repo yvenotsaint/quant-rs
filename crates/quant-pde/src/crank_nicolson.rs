@@ -1,0 +1,267 @@
+//! Crank-Nicolson scheme for 1D Black-Scholes PDE.
+
+use crate::{thomas_solve, PdeError};
+
+/// 1D Crank-Nicolson solver on a uniform price grid.
+pub struct CnScheme {
+    pub v: Vec<f64>,
+    pub dx: f64,
+    pub dt: f64,
+    pub rate: f64,
+    pub vol: f64,
+    pub n_price: usize,
+    pub n_time: usize,
+    pub s_max: f64,
+}
+
+impl CnScheme {
+    /// Build a new CN scheme for BS PDE.
+    ///
+    /// `payoff_fn`: terminal payoff at each grid point.
+    /// `bc_lower`, `bc_upper`: Dirichlet boundary values.
+    pub fn new(
+        strike: f64,
+        rate: f64,
+        vol: f64,
+        expiry: f64,
+        n_price: usize,
+        n_time: usize,
+        s_max_mult: f64,
+        payoff_fn: impl Fn(f64) -> f64,
+    ) -> Self {
+        let s_max = s_max_mult * strike;
+        let dx = s_max / n_price as f64;
+        let dt = expiry / n_time as f64;
+        let mut v = vec![0.0; n_price + 1];
+        for i in 0..=n_price {
+            let s = i as f64 * dx;
+            v[i] = payoff_fn(s);
+        }
+        Self {
+            v,
+            dx,
+            dt,
+            rate,
+            vol,
+            n_price,
+            n_time,
+            s_max,
+        }
+    }
+
+    /// Step backwards one time step.
+    pub fn step(&mut self, bc_lower: f64, bc_upper: f64) -> Result<(), PdeError> {
+        let m = self.n_price;
+        let sigma2 = self.vol * self.vol;
+        let dx = self.dx;
+        let dt = self.dt;
+        let r = self.rate;
+
+        let n_inner = m - 1;
+        let mut a = vec![0.0; n_inner];
+        let mut b = vec![0.0; n_inner];
+        let mut c = vec![0.0; n_inner];
+        let mut rhs = vec![0.0; n_inner];
+
+        for i in 1..m {
+            let s = i as f64 * dx;
+            let alpha = 0.5 * sigma2 * s * s / (dx * dx);
+            let beta = 0.5 * r * s / dx;
+            let ai = 0.5 * dt * (-alpha + beta);
+            let bi = 1.0 + dt * (alpha + 0.5 * r);
+            let ci = -0.5 * dt * (alpha + beta);
+            let ai_rhs = -0.5 * dt * (-alpha + beta);
+            let bi_rhs = 1.0 - dt * (alpha + 0.5 * r);
+            let ci_rhs = 0.5 * dt * (alpha + beta);
+
+            let idx = i - 1;
+            a[idx] = ai;
+            b[idx] = bi;
+            c[idx] = ci;
+            rhs[idx] = ai_rhs * self.v[i - 1] + bi_rhs * self.v[i] + ci_rhs * self.v[i + 1];
+
+            if i == 1 {
+                rhs[0] -= ai * bc_lower;
+            }
+            if i == m - 1 {
+                rhs[n_inner - 1] -= ci * bc_upper;
+            }
+        }
+
+        let sol = thomas_solve(&a, &b, &c, &rhs)?;
+        for i in 1..m {
+            self.v[i] = sol[i - 1];
+        }
+        self.v[0] = bc_lower;
+        self.v[m] = bc_upper;
+        Ok(())
+    }
+
+    /// Run the full backward solve.
+    pub fn solve(&mut self, bc_lower: f64, bc_upper: f64) -> Result<(), PdeError> {
+        for _ in 0..self.n_time {
+            self.step(bc_lower, bc_upper)?;
+        }
+        Ok(())
+    }
+
+    /// Run the full backward solve with discrete barrier monitoring.
+    ///
+    /// At each time step whose time falls on an `observation_dates` entry,
+    /// `apply_barrier()` is called on the value grid.
+    pub fn solve_with_barrier(
+        &mut self,
+        bc_lower: f64,
+        bc_upper: f64,
+        barrier: f64,
+        observation_dates: &[f64],
+        is_knockout: bool,
+    ) -> Result<(), PdeError> {
+        let dx = self.dx;
+        let n_price = self.n_price;
+        let grid: Vec<f64> = (0..=n_price).map(|i| i as f64 * dx).collect();
+        let strike_approx = dx * n_price as f64 * 0.5;
+        let payoff_fn = move |s: f64| -> f64 { (s - strike_approx).max(0.0) };
+        let dt = self.dt;
+
+        for step_idx in 0..self.n_time {
+            let t = (step_idx as f64) * dt;
+            self.step(bc_lower, bc_upper)?;
+
+            for &obs_t in observation_dates {
+                if (t - obs_t).abs() < dt * 0.5 {
+                    crate::discrete_barrier::apply_barrier(
+                        &mut self.v,
+                        &grid,
+                        barrier,
+                        is_knockout,
+                        payoff_fn,
+                    );
+                    break;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Interpolate the solution at spot `s`.
+    pub fn interpolate(&self, s: f64) -> f64 {
+        let idx = (s / self.dx).floor() as usize;
+        if idx + 1 >= self.v.len() {
+            return *self.v.last().unwrap_or(&0.0);
+        }
+        let f = (s - idx as f64 * self.dx) / self.dx;
+        self.v[idx] * (1.0 - f) + self.v[idx + 1] * f
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn european_call_close_to_bs() {
+        let strike = 100.0;
+        let rate = 0.05;
+        let vol = 0.2;
+        let expiry = 1.0;
+        let spot = 100.0;
+
+        let mut cn = CnScheme::new(strike, rate, vol, expiry, 200, 200, 4.0, |s| {
+            (s - strike).max(0.0)
+        });
+        cn.solve(0.0, cn.s_max - strike).unwrap();
+        let pde_price = cn.interpolate(spot);
+
+        // BS analytic
+        let d1 = ((spot / strike).ln() + (rate + 0.5 * vol * vol) * expiry) / (vol * expiry.sqrt());
+        let d2 = d1 - vol * expiry.sqrt();
+        let bs = spot * norm_cdf(d1) - strike * (-rate * expiry).exp() * norm_cdf(d2);
+
+        assert!((pde_price - bs).abs() < 0.1, "PDE {pde_price} vs BS {bs}");
+    }
+
+    fn norm_cdf(x: f64) -> f64 {
+        0.5 * (1.0 + erf(x / 2f64.sqrt()))
+    }
+
+    fn erf(x: f64) -> f64 {
+        let a1 = 0.254829592;
+        let a2 = -0.284496736;
+        let a3 = 1.421413741;
+        let a4 = -1.453152027;
+        let a5 = 1.061405429;
+        let p = 0.3275911;
+        let sign = if x < 0.0 { -1.0 } else { 1.0 };
+        let x = x.abs();
+        let t = 1.0 / (1.0 + p * x);
+        let y = 1.0 - (((((a5 * t + a4) * t) + a3) * t + a2) * t + a1) * t * (-x * x).exp();
+        sign * y
+    }
+
+    #[test]
+    fn bench_pde_european_200x200() {
+        let strike = 100.0;
+        let rate = 0.05;
+        let vol = 0.2;
+        let expiry = 1.0;
+        let spot = 100.0;
+
+        let t0 = std::time::Instant::now();
+        let mut cn = CnScheme::new(strike, rate, vol, expiry, 200, 200, 4.0, |s| {
+            (s - strike).max(0.0)
+        });
+        cn.solve(0.0, cn.s_max - strike).unwrap();
+        let _price = cn.interpolate(spot);
+        let elapsed = t0.elapsed();
+
+        eprintln!(
+            "PDE European 200x200: {}ms (release target: <50ms)",
+            elapsed.as_millis()
+        );
+    }
+
+    #[test]
+    fn bench_pde_barrier_200x200() {
+        let strike = 100.0;
+        let rate = 0.05;
+        let vol = 0.2;
+        let expiry = 1.0;
+        let spot = 100.0;
+        let barrier = 120.0;
+        let obs_dates = vec![0.25, 0.5, 0.75, 1.0];
+
+        let t0 = std::time::Instant::now();
+        let mut cn = CnScheme::new(strike, rate, vol, expiry, 200, 200, 4.0, |s| {
+            (s - strike).max(0.0)
+        });
+        cn.solve_with_barrier(0.0, cn.s_max - strike, barrier, &obs_dates, true)
+            .unwrap();
+        let _price = cn.interpolate(spot);
+        let elapsed = t0.elapsed();
+
+        eprintln!(
+            "PDE barrier 200x200: {}ms (release target: <50ms)",
+            elapsed.as_millis()
+        );
+    }
+
+    #[test]
+    fn bench_pde_american_200x200() {
+        let strike = 100.0;
+        let rate = 0.05;
+        let vol = 0.2;
+        let expiry = 1.0;
+
+        let t0 = std::time::Instant::now();
+        let _price =
+            crate::american::price_american("put", 100.0, strike, rate, vol, expiry, 200, 200, 4.0)
+                .unwrap();
+        let elapsed = t0.elapsed();
+
+        eprintln!(
+            "PDE American 200x200: {}ms (release target: <50ms)",
+            elapsed.as_millis()
+        );
+    }
+}

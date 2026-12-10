@@ -1,0 +1,18 @@
+[package]
+name = "quant-instruments"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lib]
+path = "src/lib.rs"
+
+[dependencies]
+pe-conventions = { workspace = true }
+quant-market   = { workspace = true }
+quant-models   = { workspace = true }
+payoff-dsl     = { workspace = true }
+chrono         = { workspace = true }
+serde          = { workspace = true }
+thiserror      = { workspace = true }

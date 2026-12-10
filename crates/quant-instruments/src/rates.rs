@@ -1,0 +1,344 @@
+//! Fixed-income and interest-rate contracts (Bonds, Swaps, OIS, Caps/Floors, Swaptions).
+
+use chrono::NaiveDate;
+use pe_conventions::{
+    ConventionError, DayCountConvention, FinancialCalendar, Frequency, RollConvention, StubRule,
+};
+use quant_market::{CurveId, VolSurfaceId};
+use serde::{Deserialize, Serialize};
+
+use crate::cashflows::{generate_fixed_leg, generate_floating_leg, CashFlow, IndexSpec, Leg};
+use crate::traits::{Instrument, MarketDep};
+
+/// Fixed-rate coupon bond with dated schedule and par redemption.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FixedRateBond {
+    pub issue_date: NaiveDate,
+    pub maturity_date: NaiveDate,
+    pub face_value: f64,
+    pub coupon_rate: f64,
+    pub day_count: DayCountConvention,
+    pub discount_curve_id: CurveId,
+    pub cashflows: Leg,
+}
+
+impl FixedRateBond {
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_schedule(
+        issue_date: NaiveDate,
+        maturity_date: NaiveDate,
+        face_value: f64,
+        coupon_rate: f64,
+        frequency: Frequency,
+        calendar: FinancialCalendar,
+        roll: RollConvention,
+        day_count: DayCountConvention,
+        stub: StubRule,
+        discount_curve_id: impl Into<CurveId>,
+    ) -> Result<Self, ConventionError> {
+        let mut cashflows = generate_fixed_leg(
+            issue_date,
+            maturity_date,
+            face_value,
+            coupon_rate,
+            frequency,
+            calendar,
+            roll,
+            day_count,
+            stub,
+            0,
+        )?;
+        let final_pay = cashflows
+            .last()
+            .map(|c| c.payment_date())
+            .unwrap_or(maturity_date);
+        cashflows.push(CashFlow::Redemption {
+            payment_date: final_pay,
+            amount: face_value,
+        });
+        Ok(Self {
+            issue_date,
+            maturity_date,
+            face_value,
+            coupon_rate,
+            day_count,
+            discount_curve_id: discount_curve_id.into(),
+            cashflows,
+        })
+    }
+}
+
+impl Instrument for FixedRateBond {
+    fn is_expired(&self, valuation_date: NaiveDate) -> bool {
+        self.cashflows
+            .iter()
+            .all(|cf| cf.payment_date() <= valuation_date)
+    }
+
+    fn market_dependencies(&self) -> Vec<MarketDep> {
+        vec![MarketDep::Curve(self.discount_curve_id.clone())]
+    }
+}
+
+/// Zero-coupon bond paying `face_value` at `maturity_date`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ZeroCouponBond {
+    pub maturity_date: NaiveDate,
+    pub face_value: f64,
+    pub day_count: DayCountConvention,
+    pub discount_curve_id: CurveId,
+}
+
+impl Instrument for ZeroCouponBond {
+    fn is_expired(&self, valuation_date: NaiveDate) -> bool {
+        valuation_date >= self.maturity_date
+    }
+
+    fn market_dependencies(&self) -> Vec<MarketDep> {
+        vec![MarketDep::Curve(self.discount_curve_id.clone())]
+    }
+}
+
+/// Floating-rate note (FRN) paying `index + spread` with par redemption at maturity.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FloatingRateBond {
+    pub issue_date: NaiveDate,
+    pub maturity_date: NaiveDate,
+    pub face_value: f64,
+    pub day_count: DayCountConvention,
+    pub discount_curve_id: CurveId,
+    pub index: IndexSpec,
+    pub cashflows: Leg,
+}
+
+impl FloatingRateBond {
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_schedule(
+        issue_date: NaiveDate,
+        maturity_date: NaiveDate,
+        face_value: f64,
+        spread: f64,
+        index: IndexSpec,
+        frequency: Frequency,
+        calendar: FinancialCalendar,
+        roll: RollConvention,
+        day_count: DayCountConvention,
+        stub: StubRule,
+        discount_curve_id: impl Into<CurveId>,
+    ) -> Result<Self, ConventionError> {
+        let mut cashflows = generate_floating_leg(
+            issue_date,
+            maturity_date,
+            face_value,
+            spread,
+            index.clone(),
+            frequency,
+            calendar,
+            roll,
+            day_count,
+            stub,
+            0,
+        )?;
+        let final_pay = cashflows
+            .last()
+            .map(|c| c.payment_date())
+            .unwrap_or(maturity_date);
+        cashflows.push(CashFlow::Redemption {
+            payment_date: final_pay,
+            amount: face_value,
+        });
+        Ok(Self {
+            issue_date,
+            maturity_date,
+            face_value,
+            day_count,
+            discount_curve_id: discount_curve_id.into(),
+            index,
+            cashflows,
+        })
+    }
+}
+
+impl Instrument for FloatingRateBond {
+    fn is_expired(&self, valuation_date: NaiveDate) -> bool {
+        self.cashflows
+            .iter()
+            .all(|cf| cf.payment_date() <= valuation_date)
+    }
+
+    fn market_dependencies(&self) -> Vec<MarketDep> {
+        vec![
+            MarketDep::Curve(self.discount_curve_id.clone()),
+            MarketDep::Curve(self.index.forward_curve_id.clone()),
+            MarketDep::Index(self.index.id.clone()),
+        ]
+    }
+}
+
+/// Payer pays fixed / receives floating; Receiver receives fixed / pays floating.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SwapSide {
+    Payer,
+    Receiver,
+}
+
+/// Vanilla fixed-vs-floating interest rate swap (single or dual-curve).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct VanillaSwap {
+    pub side: SwapSide,
+    pub notional: f64,
+    pub fixed_rate: f64,
+    pub day_count: DayCountConvention,
+    pub discount_curve_id: CurveId,
+    pub index: IndexSpec,
+    pub fixed_leg: Leg,
+    pub float_leg: Leg,
+}
+
+impl VanillaSwap {
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_schedule(
+        side: SwapSide,
+        effective: NaiveDate,
+        termination: NaiveDate,
+        notional: f64,
+        fixed_rate: f64,
+        fixed_freq: Frequency,
+        float_freq: Frequency,
+        calendar: FinancialCalendar,
+        roll: RollConvention,
+        fixed_dc: DayCountConvention,
+        float_dc: DayCountConvention,
+        index: IndexSpec,
+        discount_curve_id: impl Into<CurveId>,
+    ) -> Result<Self, ConventionError> {
+        let fixed_leg = generate_fixed_leg(
+            effective,
+            termination,
+            notional,
+            fixed_rate,
+            fixed_freq,
+            calendar,
+            roll,
+            fixed_dc,
+            StubRule::ShortInitial,
+            0,
+        )?;
+        let float_leg = generate_floating_leg(
+            effective,
+            termination,
+            notional,
+            0.0,
+            index.clone(),
+            float_freq,
+            calendar,
+            roll,
+            float_dc,
+            StubRule::ShortInitial,
+            0,
+        )?;
+        Ok(Self {
+            side,
+            notional,
+            fixed_rate,
+            day_count: fixed_dc,
+            discount_curve_id: discount_curve_id.into(),
+            index,
+            fixed_leg,
+            float_leg,
+        })
+    }
+}
+
+impl Instrument for VanillaSwap {
+    fn is_expired(&self, valuation_date: NaiveDate) -> bool {
+        let fixed_done = self
+            .fixed_leg
+            .iter()
+            .all(|cf| cf.payment_date() <= valuation_date);
+        let float_done = self
+            .float_leg
+            .iter()
+            .all(|cf| cf.payment_date() <= valuation_date);
+        fixed_done && float_done
+    }
+
+    fn market_dependencies(&self) -> Vec<MarketDep> {
+        vec![
+            MarketDep::Curve(self.discount_curve_id.clone()),
+            MarketDep::Curve(self.index.forward_curve_id.clone()),
+            MarketDep::Index(self.index.id.clone()),
+        ]
+    }
+}
+
+/// Overnight-Indexed Swap (OIS) — e.g. RUONIA, SOFR, ESTR.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct OisSwap {
+    pub inner: VanillaSwap,
+}
+
+impl OisSwap {
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_schedule(
+        side: SwapSide,
+        effective: NaiveDate,
+        termination: NaiveDate,
+        notional: f64,
+        fixed_rate: f64,
+        frequency: Frequency,
+        calendar: FinancialCalendar,
+        roll: RollConvention,
+        day_count: DayCountConvention,
+        overnight_index: IndexSpec,
+        discount_curve_id: impl Into<CurveId>,
+    ) -> Result<Self, ConventionError> {
+        Ok(Self {
+            inner: VanillaSwap::from_schedule(
+                side,
+                effective,
+                termination,
+                notional,
+                fixed_rate,
+                frequency,
+                frequency,
+                calendar,
+                roll,
+                day_count,
+                day_count,
+                overnight_index,
+                discount_curve_id,
+            )?,
+        })
+    }
+}
+
+impl Instrument for OisSwap {
+    fn is_expired(&self, valuation_date: NaiveDate) -> bool {
+        self.inner.is_expired(valuation_date)
+    }
+
+    fn market_dependencies(&self) -> Vec<MarketDep> {
+        self.inner.market_dependencies()
+    }
+}
+
+/// European swaption (option to enter a `VanillaSwap` at `expiry`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Swaption {
+    pub expiry: NaiveDate,
+    pub underlying: VanillaSwap,
+    pub vol_surface_id: VolSurfaceId,
+}
+
+impl Instrument for Swaption {
+    fn is_expired(&self, valuation_date: NaiveDate) -> bool {
+        valuation_date >= self.expiry
+    }
+
+    fn market_dependencies(&self) -> Vec<MarketDep> {
+        let mut deps = self.underlying.market_dependencies();
+        deps.push(MarketDep::VolSurface(self.vol_surface_id.clone()));
+        deps
+    }
+}

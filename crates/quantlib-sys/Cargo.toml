@@ -1,0 +1,29 @@
+[package]
+name = "quantlib-sys"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+build = "build.rs"
+
+[lib]
+path = "src/lib.rs"
+
+[features]
+default = []
+build-ql = []
+
+[dependencies]
+cxx = "1.0"
+chrono = { workspace = true }
+serde = { workspace = true }
+thiserror = { workspace = true }
+parking_lot = { workspace = true }
+
+[build-dependencies]
+cxx-build = "1.0"
+cmake = "0.1"
+
+[dev-dependencies]
+quant-models = { path = "../quant-models" }

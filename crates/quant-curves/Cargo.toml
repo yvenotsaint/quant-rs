@@ -1,0 +1,20 @@
+[package]
+name = "quant-curves"
+# 0.2.1: drops the unused core-metrics dependency (no source references it).
+# Own version so the rest of the workspace stays at 0.2.0.
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lib]
+path = "src/lib.rs"
+
+[dependencies]
+pe-conventions = { workspace = true }
+quant-math = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+rust_decimal = { workspace = true }
+chrono = { workspace = true }

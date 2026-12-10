@@ -1,0 +1,269 @@
+//! Generic multi-instrument `PiecewiseYieldCurve` bootstrapper driven by composable [`RateHelper`]s.
+//!
+//! Analogous to QuantLib's `PiecewiseYieldCurve<Discount, LogLinear>` with Deposit, OIS,
+//! and Par Swap helpers. Uses log-linear discount-factor interpolation so forward rates
+//! are piecewise-constant and every calibration helper reprices to `< 1e-10` NPV.
+
+use chrono::NaiveDate;
+use pe_conventions::DayCountConvention;
+use quant_math::bisect;
+use serde::{Deserialize, Serialize};
+
+use crate::{Curve, CurveError};
+
+/// Calibration instrument helper for [`PiecewiseYieldCurve::bootstrap`].
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub enum RateHelper {
+    /// Money-market deposit with simple interest: `DF(T) = 1 / (1 + r * T)`.
+    Deposit { tenor_years: f64, rate: f64 },
+    /// Overnight-indexed swap (single-payment for `<= 1Y`, periodic for `> 1Y`).
+    Ois {
+        tenor_years: f64,
+        par_rate: f64,
+        pay_freq: u32,
+    },
+    /// Vanilla par fixed-vs-floating swap with fixed leg paying `fixed_freq` times/year.
+    Swap {
+        tenor_years: f64,
+        par_rate: f64,
+        fixed_freq: u32,
+    },
+}
+
+impl RateHelper {
+    pub fn maturity(&self) -> f64 {
+        match *self {
+            RateHelper::Deposit { tenor_years, .. }
+            | RateHelper::Ois { tenor_years, .. }
+            | RateHelper::Swap { tenor_years, .. } => tenor_years,
+        }
+    }
+
+    /// Repricing residual (NPV for unit notional; zero at exact calibration).
+    pub fn residual(&self, curve: &dyn Curve) -> f64 {
+        match *self {
+            RateHelper::Deposit { tenor_years, rate } => {
+                let df = curve.discount_factor(tenor_years);
+                df * (1.0 + rate * tenor_years) - 1.0
+            }
+            RateHelper::Ois {
+                tenor_years,
+                par_rate,
+                pay_freq,
+            } => {
+                if tenor_years <= 1.0 + 1e-9 {
+                    let df = curve.discount_factor(tenor_years);
+                    df * (1.0 + par_rate * tenor_years) - 1.0
+                } else {
+                    par_swap_residual(curve, tenor_years, par_rate, pay_freq.max(1))
+                }
+            }
+            RateHelper::Swap {
+                tenor_years,
+                par_rate,
+                fixed_freq,
+            } => par_swap_residual(curve, tenor_years, par_rate, fixed_freq.max(1)),
+        }
+    }
+}
+
+fn par_swap_residual(curve: &dyn Curve, tenor_years: f64, par_rate: f64, freq: u32) -> f64 {
+    let dt = 1.0 / (freq as f64);
+    let n = (tenor_years / dt).round().max(1.0) as usize;
+    let mut annuity = 0.0;
+    let mut prev = 0.0;
+    for i in 1..=n {
+        let t = if i == n {
+            tenor_years
+        } else {
+            (i as f64) * dt
+        };
+        let tau = t - prev;
+        annuity += tau * curve.discount_factor(t);
+        prev = t;
+    }
+    let float_leg = 1.0 - curve.discount_factor(tenor_years);
+    par_rate * annuity - float_leg
+}
+
+/// Date-aware piecewise log-linear discount-factor yield curve.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PiecewiseYieldCurve {
+    pub reference_date: NaiveDate,
+    pub day_count: DayCountConvention,
+    pub tenors: Vec<f64>,
+    pub discount_factors: Vec<f64>,
+}
+
+impl PiecewiseYieldCurve {
+    /// Construct from pre-computed `(tenor, discount_factor)` pillars.
+    pub fn from_pillars(
+        reference_date: NaiveDate,
+        day_count: DayCountConvention,
+        tenors: Vec<f64>,
+        discount_factors: Vec<f64>,
+    ) -> Result<Self, CurveError> {
+        if tenors.is_empty() {
+            return Err(CurveError::Empty);
+        }
+        if tenors.len() != discount_factors.len() {
+            return Err(CurveError::PillarMismatch(format!(
+                "{} tenors vs {} discount factors",
+                tenors.len(),
+                discount_factors.len()
+            )));
+        }
+        Ok(Self {
+            reference_date,
+            day_count,
+            tenors,
+            discount_factors,
+        })
+    }
+
+    /// Bootstrap a [`PiecewiseYieldCurve`] from an unsorted slice of [`RateHelper`]s.
+    pub fn bootstrap(
+        reference_date: NaiveDate,
+        day_count: DayCountConvention,
+        helpers: &[RateHelper],
+    ) -> Result<Self, CurveError> {
+        if helpers.is_empty() {
+            return Err(CurveError::Empty);
+        }
+        let mut sorted: Vec<RateHelper> = helpers.to_vec();
+        sorted.sort_by(|a, b| a.maturity().total_cmp(&b.maturity()));
+
+        let mut tenors = Vec::with_capacity(sorted.len());
+        let mut dfs = Vec::with_capacity(sorted.len());
+
+        for helper in sorted {
+            let t = helper.maturity();
+            if t <= 0.0 {
+                return Err(CurveError::PillarMismatch(format!(
+                    "non-positive helper maturity {t}"
+                )));
+            }
+            // Solve for DF(t) in (1e-6, 2.0) via bisection so helper.residual == 0.
+            let f = |df_t: f64| -> f64 {
+                let mut ts = tenors.clone();
+                let mut ds = dfs.clone();
+                ts.push(t);
+                ds.push(df_t);
+                let trial = PiecewiseYieldCurve {
+                    reference_date,
+                    day_count,
+                    tenors: ts,
+                    discount_factors: ds,
+                };
+                helper.residual(&trial)
+            };
+
+            let df_t = bisect(f, 1e-6, 2.0, 1e-13, 200).map_err(|e| {
+                CurveError::PillarMismatch(format!(
+                    "bootstrap failed at maturity {t}y: {e}"
+                ))
+            })?;
+            tenors.push(t);
+            dfs.push(df_t);
+        }
+
+        Ok(Self {
+            reference_date,
+            day_count,
+            tenors,
+            discount_factors: dfs,
+        })
+    }
+}
+
+impl Curve for PiecewiseYieldCurve {
+    fn discount_factor(&self, t: f64) -> f64 {
+        if t <= 0.0 || self.tenors.is_empty() {
+            return 1.0;
+        }
+        if t <= self.tenors[0] {
+            let z0 = -self.discount_factors[0].ln() / self.tenors[0];
+            return (-z0 * t).exp();
+        }
+        let last = self.tenors.len() - 1;
+        if t >= self.tenors[last] {
+            let zl = -self.discount_factors[last].ln() / self.tenors[last];
+            return (-zl * t).exp();
+        }
+        let i = self.tenors.partition_point(|&x| x < t);
+        let (t0, t1) = (self.tenors[i - 1], self.tenors[i]);
+        let (ln0, ln1) = (
+            self.discount_factors[i - 1].ln(),
+            self.discount_factors[i].ln(),
+        );
+        let w = (t - t0) / (t1 - t0);
+        (ln0 + w * (ln1 - ln0)).exp()
+    }
+
+    fn zero_rate(&self, t: f64) -> f64 {
+        if t <= 1e-12 {
+            if self.tenors.is_empty() {
+                return 0.0;
+            }
+            return -self.discount_factors[0].ln() / self.tenors[0];
+        }
+        -self.discount_factor(t).ln() / t
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn piecewise_bootstrap_reprices_deposits_and_swaps_to_1e_10() {
+        let ref_date = NaiveDate::from_ymd_opt(2026, 6, 1).unwrap();
+        let helpers = vec![
+            RateHelper::Deposit {
+                tenor_years: 0.25,
+                rate: 0.042,
+            },
+            RateHelper::Deposit {
+                tenor_years: 0.5,
+                rate: 0.044,
+            },
+            RateHelper::Ois {
+                tenor_years: 1.0,
+                par_rate: 0.045,
+                pay_freq: 1,
+            },
+            RateHelper::Swap {
+                tenor_years: 2.0,
+                par_rate: 0.047,
+                fixed_freq: 2,
+            },
+            RateHelper::Swap {
+                tenor_years: 5.0,
+                par_rate: 0.050,
+                fixed_freq: 2,
+            },
+            RateHelper::Swap {
+                tenor_years: 10.0,
+                par_rate: 0.052,
+                fixed_freq: 2,
+            },
+        ];
+
+        let curve = PiecewiseYieldCurve::bootstrap(
+            ref_date,
+            DayCountConvention::Act365F,
+            &helpers,
+        )
+        .unwrap();
+
+        for h in &helpers {
+            let res = h.residual(&curve);
+            assert!(
+                res.abs() < 1e-10,
+                "helper {:?} residual {} exceeds 1e-10",
+                h,
+                res
+            );
+        }
+    }
+}

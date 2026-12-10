@@ -1,0 +1,174 @@
+//! Credit and structured-product pricing engines (`MidpointCdsEngine`, `PayoffDslMcEngine`).
+
+use payoff_dsl::PricePath;
+use quant_credit::cds_pv;
+use quant_instruments::{
+    CreditDefaultSwap, EngineError, Instrument, PricingEngine, PricingResult, ProtectionSide,
+    StructuredNote,
+};
+use quant_market::MarketContext;
+use quant_mc::euler_maruyama::GbmPathParams;
+use quant_mc::multi_asset::correlated_gbm_paths;
+
+/// Midpoint hazard-rate CDS pricing engine wrapping `quant_credit::cds_pv`.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct MidpointCdsEngine;
+
+impl PricingEngine<CreditDefaultSwap> for MidpointCdsEngine {
+    fn price(
+        &self,
+        cds: &CreditDefaultSwap,
+        ctx: &MarketContext,
+    ) -> Result<PricingResult, EngineError> {
+        if cds.is_expired(ctx.valuation_date()) {
+            return Ok(PricingResult::from_npv(0.0));
+        }
+        let tenor = cds.day_count.year_fraction(ctx.valuation_date(), cds.maturity_date);
+        let disc = ctx.curve(&cds.discount_curve_id)?;
+        let hazard = ctx.hazard_curve(&cds.hazard_curve_id)?;
+
+        // `cds_pv` returns protection_leg - spread * premium_leg for unit notional.
+        let unit_buyer_pv = cds_pv(
+            hazard,
+            |t| disc.zero_rate(t),
+            cds.running_spread,
+            tenor,
+            cds.recovery_rate,
+            cds.premium_frequency.max(1),
+        );
+        let sign = match cds.side {
+            ProtectionSide::Buyer => 1.0,
+            ProtectionSide::Seller => -1.0,
+        };
+        Ok(PricingResult::from_npv(sign * cds.notional * unit_buyer_pv))
+    }
+}
+
+/// Correlated multi-asset Monte Carlo engine for declarative `payoff-dsl` [`StructuredNote`]s.
+#[derive(Debug, Clone, Copy)]
+pub struct PayoffDslMcEngine {
+    pub paths: usize,
+    pub seed: u64,
+}
+
+impl Default for PayoffDslMcEngine {
+    fn default() -> Self {
+        Self {
+            paths: 20_000,
+            seed: 42,
+        }
+    }
+}
+
+impl PricingEngine<StructuredNote> for PayoffDslMcEngine {
+    fn price(
+        &self,
+        note: &StructuredNote,
+        ctx: &MarketContext,
+    ) -> Result<PricingResult, EngineError> {
+        if note.is_expired(ctx.valuation_date()) {
+            return Ok(PricingResult::from_npv(0.0));
+        }
+        let n_assets = note.underlyings.len();
+        if n_assets == 0 || note.vol_surfaces.len() != n_assets {
+            return Err(EngineError::InvalidInput(
+                "structured note requires matching non-empty underlyings and vol_surfaces".into(),
+            ));
+        }
+
+        let val_date = ctx.valuation_date();
+        let disc = ctx.curve(&note.discount_curve_id)?;
+
+        let future_dates: Vec<chrono::NaiveDate> = note
+            .observation_dates
+            .iter()
+            .copied()
+            .filter(|&d| d > val_date)
+            .collect();
+        if future_dates.is_empty() {
+            return Ok(PricingResult::from_npv(0.0));
+        }
+
+        let obs_times: Vec<f64> = future_dates
+            .iter()
+            .map(|&d| note.day_count.year_fraction(val_date, d))
+            .collect();
+        let obs_days: Vec<u32> = future_dates
+            .iter()
+            .map(|&d| (d - val_date).num_days().max(0) as u32)
+            .collect();
+        let t_mat = *obs_times.last().unwrap();
+        let r_mat = disc.zero_rate(t_mat);
+
+        let n_steps = obs_times.len().max(1);
+        let mut asset_params = Vec::with_capacity(n_assets);
+        for i in 0..n_assets {
+            let s0 = ctx.spot(&note.underlyings[i])?;
+            let vol = ctx
+                .vol_surface(&note.vol_surfaces[i])?
+                .implied_vol(s0, t_mat);
+            asset_params.push(GbmPathParams {
+                s0,
+                drift: r_mat,
+                vol,
+                maturity: t_mat,
+                steps: n_steps,
+            });
+        }
+
+        // Build n_assets x n_assets correlation matrix (identity if none supplied).
+        let corr: Vec<Vec<f64>> = if let Some(corr_id) = &note.correlation_id {
+            let mat = ctx.correlation(corr_id)?;
+            (0..n_assets)
+                .map(|i| {
+                    (0..n_assets)
+                        .map(|j| {
+                            mat.get_by_name(note.underlyings[i].as_str(), note.underlyings[j].as_str())
+                                .unwrap_or(if i == j { 1.0 } else { 0.0 })
+                        })
+                        .collect()
+                })
+                .collect()
+        } else {
+            (0..n_assets)
+                .map(|i| (0..n_assets).map(|j| if i == j { 1.0 } else { 0.0 }).collect())
+                .collect()
+        };
+
+        let paths = correlated_gbm_paths(&asset_params, &corr, n_steps, self.paths, self.seed)
+            .map_err(|e| EngineError::Numerical(e.to_string()))?;
+
+        let n_paths = paths.len() as f64;
+        let mut sum = 0.0;
+        let mut sum_sq = 0.0;
+
+        for path in &paths {
+            let mut price_path = PricePath::new();
+            for (asset_idx, spot_id) in note.underlyings.iter().enumerate() {
+                price_path.insert(spot_id.as_str(), 0, asset_params[asset_idx].s0);
+                for (step_idx, &day) in obs_days.iter().enumerate() {
+                    price_path.insert(spot_id.as_str(), day, path[asset_idx][step_idx + 1]);
+                }
+            }
+            let cfs = note
+                .payoff
+                .evaluate(&price_path)
+                .map_err(|e| EngineError::Numerical(e.to_string()))?;
+            let mut path_pv = 0.0;
+            for cf in cfs {
+                let t_cf = cf.t as f64 / 365.0;
+                path_pv += cf.amount * disc.discount_factor(t_cf);
+            }
+            sum += path_pv;
+            sum_sq += path_pv * path_pv;
+        }
+
+        let mean = sum / n_paths;
+        let var = ((sum_sq / n_paths) - mean * mean).max(0.0);
+        let std_err = (var / n_paths).sqrt();
+
+        Ok(PricingResult::from_npv(mean)
+            .with_result("std_error", std_err)
+            .with_result("paths", n_paths))
+    }
+}

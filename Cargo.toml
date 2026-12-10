@@ -1,0 +1,70 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/pe-conventions",
+    "crates/quant-math",
+    "crates/quant-calib",
+    "crates/quant-curves",
+    "crates/quant-surfaces",
+    "crates/quant-credit",
+    "crates/quant-market",
+    "crates/quant-models",
+    "crates/quant-rates-models",
+    "crates/quant-mc",
+    "crates/quant-pde",
+    "crates/payoff-dsl",
+    "crates/quant-payoffs",
+    "crates/quant-instruments",
+    "crates/quant-engines",
+    "crates/quant-risk",
+    "crates/quant-rs",
+    "crates/quantlib-sys",
+    "crates/ql-parity-tests",
+]
+
+[workspace.package]
+version      = "0.1.0"
+edition      = "2021"
+rust-version = "1.88"
+license      = "MIT OR Apache-2.0"
+repository   = "https://github.com/yvenotsaint/quant-rs"
+homepage     = "https://github.com/yvenotsaint/quant-rs"
+keywords     = ["quant", "finance", "quantlib", "derivatives", "pricing"]
+categories   = ["finance", "mathematics", "simulation"]
+
+[workspace.dependencies]
+# ── Internal workspace crates ────────────────────────────────────────────────
+pe-conventions     = { version = "0.1.0", path = "crates/pe-conventions" }
+quant-math         = { version = "0.1.0", path = "crates/quant-math" }
+quant-calib        = { version = "0.1.0", path = "crates/quant-calib" }
+quant-curves       = { version = "0.1.0", path = "crates/quant-curves" }
+quant-surfaces     = { version = "0.1.0", path = "crates/quant-surfaces" }
+quant-credit       = { version = "0.1.0", path = "crates/quant-credit" }
+quant-market       = { version = "0.1.0", path = "crates/quant-market" }
+quant-models       = { version = "0.1.0", path = "crates/quant-models" }
+quant-rates-models = { version = "0.1.0", path = "crates/quant-rates-models" }
+quant-mc           = { version = "0.1.0", path = "crates/quant-mc" }
+quant-pde          = { version = "0.1.0", path = "crates/quant-pde" }
+payoff-dsl         = { version = "0.1.0", path = "crates/payoff-dsl" }
+quant-payoffs      = { version = "0.1.0", path = "crates/quant-payoffs" }
+quant-instruments  = { version = "0.1.0", path = "crates/quant-instruments" }
+quant-engines      = { version = "0.1.0", path = "crates/quant-engines" }
+quant-risk         = { version = "0.1.0", path = "crates/quant-risk" }
+quantlib-sys       = { path = "crates/quantlib-sys" }
+
+# ── External crates.io dependencies ──────────────────────────────────────────
+chrono       = { version = "0.4", features = ["serde"] }
+serde        = { version = "1.0", features = ["derive"] }
+serde_json   = "1.0"
+thiserror    = "2.0"
+rust_decimal = { version = "1.36", features = ["serde"] }
+rand         = "0.8"
+rand_distr   = "0.4"
+rayon        = "1.12"
+parking_lot  = "0.12"
+criterion    = { version = "0.5", features = ["html_reports"] }
+
+[profile.release]
+opt-level     = 3
+lto           = "thin"
+codegen-units = 1

@@ -1,0 +1,22 @@
+[package]
+name = "quant-market"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lib]
+path = "src/lib.rs"
+
+[features]
+default = []
+parallel = ["dep:rayon"]
+
+[dependencies]
+quant-curves   = { workspace = true }
+quant-surfaces = { workspace = true }
+quant-credit   = { workspace = true }
+chrono         = { workspace = true }
+serde          = { workspace = true }
+thiserror      = { workspace = true }
+rayon          = { version = "1.12", optional = true }

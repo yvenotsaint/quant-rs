@@ -1,0 +1,22 @@
+[package]
+name = "quant-engines"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lib]
+path = "src/lib.rs"
+
+[dependencies]
+pe-conventions    = { workspace = true }
+quant-curves      = { workspace = true }
+quant-surfaces    = { workspace = true }
+quant-market      = { workspace = true }
+quant-models      = { workspace = true }
+quant-mc          = { workspace = true }
+quant-pde         = { workspace = true }
+quant-credit      = { workspace = true }
+quant-instruments = { workspace = true }
+payoff-dsl        = { workspace = true }
+chrono            = { workspace = true }

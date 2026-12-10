@@ -1,0 +1,29 @@
+[package]
+name = "quant-models"
+# 0.2.1: drops the unused core-metrics dependency (no source references it).
+# Own version so the rest of the workspace stays at 0.2.0.
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lib]
+path = "src/lib.rs"
+
+[features]
+simd = []
+
+[dependencies]
+quant-math = { workspace = true }
+chrono = { workspace = true }
+serde = { workspace = true }
+thiserror = { workspace = true }
+quant-surfaces = { workspace = true }
+quant-credit = { workspace = true }
+
+[dev-dependencies]
+quant-mc = { path = "../quant-mc" }
+quant-pde = { path = "../quant-pde" }
+quant-rates-models = { path = "../quant-rates-models" }
+quant-calib = { path = "../quant-calib" }
+quant-curves = { path = "../quant-curves" }
