@@ -34,3 +34,6 @@ quant-payoffs      = { workspace = true }
 quant-instruments  = { workspace = true }
 quant-engines      = { workspace = true }
 quant-risk         = { workspace = true }
+
+[dev-dependencies]
+chrono             = { workspace = true }

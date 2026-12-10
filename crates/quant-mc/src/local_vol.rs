@@ -9,7 +9,7 @@ pub trait LocalVolSurface {
 
 /// Generate local-vol paths via Euler-Maruyama.
 ///
-/// At each step, Dupire σ_loc(S[i], t[i]) is looked up via the
+/// At each step, Dupire `σ_loc(S[i], t[i])` is looked up via the
 /// provided surface. σ_loc is clamped to [0.01, 5.0] for numerical stability.
 ///
 /// Returns `n_paths` paths, each of length `steps + 1` (including t=0).

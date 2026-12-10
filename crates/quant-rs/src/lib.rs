@@ -2,6 +2,47 @@
 //!
 //! Re-exports all modular crates under ergonomic namespaces plus a [`prelude`] for
 //! quick scripting and application integration.
+//!
+//! # Quick Start
+//!
+//! ```
+//! use chrono::NaiveDate;
+//! use quant_rs::prelude::*;
+//! use std::sync::Arc;
+//!
+//! let d0 = NaiveDate::from_ymd_opt(2026, 1, 1).unwrap();
+//! let expiry = NaiveDate::from_ymd_opt(2027, 1, 1).unwrap();
+//!
+//! let option = EuropeanOption {
+//!     kind: OptionKind::Call,
+//!     strike: 100.0,
+//!     expiry,
+//!     day_count: DayCountConvention::Act365F,
+//!     spot_id: SpotId::from("EQ"),
+//!     discount_curve_id: CurveId::from("USD"),
+//!     dividend_curve_id: None,
+//!     vol_surface_id: VolSurfaceId::from("EQ_VOL"),
+//! };
+//!
+//! let ctx = MarketContext::new(d0)
+//!     .with_spot("EQ", 100.0)
+//!     .with_curve("USD", Arc::new(FlatCurve::new(0.05)))
+//!     .with_vol_surface("EQ_VOL", Arc::new(FlatVol { sigma: 0.20 }));
+//!
+//! let bs = AnalyticBlackScholesEngine.price(&option, &ctx).unwrap();
+//! let tree = BinomialTreeEngine::crr(500).price(&option, &ctx).unwrap();
+//! assert!((bs.npv - tree.npv).abs() < 0.02);
+//!
+//! // Immutable parallel curve bump without mutating `ctx`:
+//! let bumped = ctx
+//!     .apply_bump(&BumpSpec::CurveParallelBump {
+//!         id: CurveId::from("USD"),
+//!         bp: 1.0,
+//!     })
+//!     .unwrap();
+//! let bs_up = AnalyticBlackScholesEngine.price(&option, &bumped).unwrap();
+//! assert!(bs_up.npv > bs.npv);
+//! ```
 
 #![forbid(unsafe_code)]
 

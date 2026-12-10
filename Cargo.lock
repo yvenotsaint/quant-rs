@@ -881,6 +881,7 @@ dependencies = [
 name = "quant-rs"
 version = "0.1.0"
 dependencies = [
+ "chrono",
  "payoff-dsl",
  "pe-conventions",
  "quant-calib",

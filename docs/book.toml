@@ -1,0 +1,18 @@
+[book]
+title = "A Rust QuantLib Guide (quant-rs)"
+authors = ["quant-rs contributors"]
+language = "en"
+src = "."
+description = "Lock-free, pure-Rust quantitative finance library inspired by QuantLib and verified against QuantLib C++ v1.38."
+
+[output.html]
+mathjax-support = true
+default-theme = "rust"
+preferred-dark-theme = "coal"
+git-repository-url = "https://github.com/yvenotsaint/quant-rs"
+edit-url-template = "https://github.com/yvenotsaint/quant-rs/edit/main/docs/{path}"
+site-url = "/quant-rs/"
+
+[output.html.fold]
+enable = true
+level = 1

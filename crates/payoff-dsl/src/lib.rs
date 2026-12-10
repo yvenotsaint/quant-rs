@@ -1,8 +1,6 @@
 //! payoff-dsl: structured-product payoff DSL.
 //!
 //! Percent barriers in `PhoenixDecoupled` are **performance fractions** (0.90 = 90%).
-//! [`pricing_schema`](https://xccy.io/schemas/structured-note-pricing/1.0.json) uses percent points;
-//! use [`compile::phoenix_decoupled_from_record`] (feature `strp-compile`) to convert.
 
 #![forbid(unsafe_code)]
 

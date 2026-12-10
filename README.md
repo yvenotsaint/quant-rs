@@ -76,7 +76,15 @@ QUANTLIB_PREFIX=/opt/quantlib-1.38 cargo test -p ql-parity-tests --features buil
 
 ## Documentation
 
-See [`docs/SUMMARY.md`](docs/SUMMARY.md) for **A Rust QuantLib Guide**, structured alongside `quantlibguide.com`.
+- **Online Guide (mdBook):** [`yvenotsaint.github.io/quant-rs`](https://yvenotsaint.github.io/quant-rs/) — 10-chapter **A Rust QuantLib Guide**, structured alongside `quantlibguide.com` (source in [`docs/SUMMARY.md`](docs/SUMMARY.md)).
+- **API Reference (`rustdoc`):** [`yvenotsaint.github.io/quant-rs/api/quant_rs/`](https://yvenotsaint.github.io/quant-rs/api/quant_rs/).
+- **Runnable Examples:**
+  ```bash
+  cargo run -p quant-rs --example quickstart_multi_engine
+  cargo run -p quant-rs --example curve_bootstrap_and_swap
+  cargo run -p quant-rs --example scenario_greeks_parallel
+  cargo run -p quant-rs --example structured_payoff_dsl
+  ```
 
 ## License
 
