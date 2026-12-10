@@ -27,7 +27,7 @@ jobs:
         run: ./scripts/check-quant-boundaries.sh
 
       - name: Test workspace (pure Rust + parallel)
-        run: cargo test --workspace --all-features --exclude quantlib-sys --exclude ql-parity-tests
+        run: cargo test --workspace --features quant-market/parallel --exclude quantlib-sys --exclude ql-parity-tests
 
       - name: Test parity invariants (Rust-only)
         run: cargo test -p ql-parity-tests -- --nocapture

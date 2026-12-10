@@ -18,9 +18,9 @@ std::unique_ptr<QlDateHandle> ql_date_new(int year, int month, int day) {
     return h;
 }
 
-int ql_date_year(const QlDateHandle& h)  { return h->date.year(); }
-int ql_date_month(const QlDateHandle& h) { return static_cast<int>(h->date.month()); }
-int ql_date_day(const QlDateHandle& h)   { return static_cast<int>(h->date.dayOfMonth()); }
+int ql_date_year(const QlDateHandle& h)  { return h.date.year(); }
+int ql_date_month(const QlDateHandle& h) { return static_cast<int>(h.date.month()); }
+int ql_date_day(const QlDateHandle& h)   { return static_cast<int>(h.date.dayOfMonth()); }
 
 std::unique_ptr<QlContextHandle> ql_context_new() {
     auto ctx = std::make_unique<QlContextHandle>();
@@ -41,7 +41,7 @@ std::unique_ptr<QlQuoteHandle> ql_quote_new(double value) {
 }
 
 double ql_quote_value(const QlQuoteHandle& h) {
-    return h->quote->value();
+    return h.quote->value();
 }
 
 std::unique_ptr<QlYtsHandle> ql_flat_forward(
@@ -79,7 +79,7 @@ std::unique_ptr<QlYtsHandle> ql_flat_forward(
     auto quote = std::make_shared<QuantLib::SimpleQuote>(rate);
     h->yts = std::make_shared<QuantLib::FlatForward>(
         0, QuantLib::Calendar(),
-        QuantLib::Handle<QuantLib::SimpleQuote>(quote),
+        QuantLib::Handle<QuantLib::Quote>(quote),
         dc, comp, freq);
 
     return h;
@@ -162,7 +162,7 @@ std::unique_ptr<QlVtsHandle> ql_black_constant_vol(
 
     auto quote = std::make_shared<QuantLib::SimpleQuote>(volatility);
     h->vts = std::make_shared<QuantLib::BlackConstantVol>(
-        0, cal, QuantLib::Handle<QuantLib::SimpleQuote>(quote), dc);
+        0, cal, QuantLib::Handle<QuantLib::Quote>(quote), dc);
 
     return h;
 }
@@ -180,7 +180,7 @@ QlEuropeanResult ql_price_european(
     auto q_ts = QuantLib::Handle<QuantLib::YieldTermStructure>(
         std::make_shared<QuantLib::FlatForward>(
             0, QuantLib::Calendar(),
-            QuantLib::Handle<QuantLib::SimpleQuote>(
+            QuantLib::Handle<QuantLib::Quote>(
                 std::make_shared<QuantLib::SimpleQuote>(dividend_yield)),
             QuantLib::Actual365Fixed(), QuantLib::Continuous));
 
