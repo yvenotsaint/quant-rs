@@ -1,5 +1,6 @@
 fn main() {
     println!("cargo:rerun-if-changed=src/lib.rs");
+    println!("cargo:rerun-if-changed=src/bridge.rs");
     println!("cargo:rerun-if-changed=src/ql_bridge.h");
     println!("cargo:rerun-if-changed=src/ql_bridge.cc");
     println!("cargo:rerun-if-changed=src/ql_wrapper.cc");
@@ -11,7 +12,7 @@ fn main() {
     {
         use std::path::PathBuf;
 
-        let mut bridge = cxx_build::bridge("src/lib.rs");
+        let mut bridge = cxx_build::bridge("src/bridge.rs");
         bridge.file("src/ql_bridge.cc").std("c++17");
 
         if let Ok(prefix) = std::env::var("QUANTLIB_PREFIX") {
@@ -50,6 +51,10 @@ fn main() {
                 );
             };
 
+            // Compile bridge FIRST so `libquantlib-sys-cxx.a` appears before `libQuantLib.a`
+            // on the linker command line (required by GNU ld / lld for static archives).
+            bridge.compile("quantlib-sys-cxx");
+
             println!("cargo:rustc-link-search=native={}", chosen_lib_dir.display());
             if chosen_lib_dir.join("libQuantLib.a").exists() {
                 println!("cargo:rustc-link-lib=static=QuantLib");
@@ -59,6 +64,10 @@ fn main() {
         } else {
             // Fallback: build vendored QuantLib + wrapper via cmake.
             let dst = cmake::build(".");
+            bridge
+                .include("vendor/quantlib")
+                .include(format!("{}/include", dst.display()));
+            bridge.compile("quantlib-sys-cxx");
             println!("cargo:rustc-link-search=native={}/build", dst.display());
             println!(
                 "cargo:rustc-link-search=native={}/build/vendor/quantlib/ql",
@@ -66,14 +75,9 @@ fn main() {
             );
             println!("cargo:rustc-link-lib=static=ql_wrapper");
             println!("cargo:rustc-link-lib=static=QuantLib");
-            bridge
-                .include("vendor/quantlib")
-                .include(format!("{}/include", dst.display()));
         }
 
         #[cfg(unix)]
         println!("cargo:rustc-link-lib=pthread");
-
-        bridge.compile("quantlib-sys-cxx");
     }
 }
