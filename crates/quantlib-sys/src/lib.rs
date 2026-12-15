@@ -473,7 +473,7 @@ impl QuantLibContext {
     pub fn set_date(&mut self, date: QlDate) -> Result<(), QlError> {
         let d = ffi::ql_date_new(date.year, date.month as i32, date.day as i32)
             .map_err(|e| QlError::QlError(e.to_string()))?;
-        self.ctx.pin_mut().ql_context_set_date(&d);
+        ffi::ql_context_set_date(self.ctx.pin_mut(), &d);
         Ok(())
     }
 }
