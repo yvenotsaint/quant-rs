@@ -32,14 +32,19 @@ struct QlContextHandle {
     QuantLib::Date evaluation_date;
 };
 
-struct QlEuropeanResult {
+#ifndef CXXBRIDGE1_STRUCT_ql_sys$QlEuropeanResult
+#define CXXBRIDGE1_STRUCT_ql_sys$QlEuropeanResult
+struct QlEuropeanResult final {
     double npv;
     double delta;
     double gamma;
     double vega;
     double theta;
     double rho;
+
+    using IsRelocatable = ::std::true_type;
 };
+#endif // CXXBRIDGE1_STRUCT_ql_sys$QlEuropeanResult
 
 // Date
 std::unique_ptr<QlDateHandle> ql_date_new(int year, int month, int day);

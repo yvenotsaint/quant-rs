@@ -5,7 +5,7 @@
 //!
 //! Requires cmake >= 3.15 and a C++17 compiler when `build-ql` is enabled.
 
-#![forbid(unsafe_code)]
+#![cfg_attr(not(feature = "build-ql"), forbid(unsafe_code))]
 
 use chrono::Datelike;
 use serde::{Deserialize, Serialize};
@@ -108,6 +108,15 @@ pub struct QlEuropeanResult {
 #[cfg(feature = "build-ql")]
 #[cxx::bridge(namespace = "ql_sys")]
 mod ffi {
+    struct QlEuropeanResult {
+        npv: f64,
+        delta: f64,
+        gamma: f64,
+        vega: f64,
+        theta: f64,
+        rho: f64,
+    }
+
     extern "Rust" {
         type QlDate;
     }
@@ -304,7 +313,15 @@ pub mod oracle {
     pub fn price_european_bs(
         kind: QlOptionType, spot: f64, strike: f64, r: f64, q: f64, sigma: f64, t_days: i32,
     ) -> Result<QlEuropeanResult, QlError> {
-        Ok(ffi::ql_price_european_bs(kind as i32, spot, strike, r, q, sigma, t_days))
+        let res = ffi::ql_price_european_bs(kind as i32, spot, strike, r, q, sigma, t_days);
+        Ok(QlEuropeanResult {
+            npv: res.npv,
+            delta: res.delta,
+            gamma: res.gamma,
+            vega: res.vega,
+            theta: res.theta,
+            rho: res.rho,
+        })
     }
 
     #[cfg(not(feature = "build-ql"))]
@@ -729,7 +746,7 @@ pub fn bond_dirty_pv_piecewise_zeros(
             pv += amt * ffi::ql_yts_discount_factor(&yts, t);
         }
         Ok(pv)
-    })?
+    })
 }
 
 #[cfg(not(feature = "build-ql"))]
