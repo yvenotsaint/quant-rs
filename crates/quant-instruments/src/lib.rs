@@ -16,7 +16,7 @@ pub use cashflows::{generate_fixed_leg, generate_floating_leg, CashFlow, IndexSp
 pub use credit::{CreditDefaultSwap, ProtectionSide, StructuredNote};
 pub use options::{AmericanOption, BarrierKind, BarrierOption, DigitalOption, EuropeanOption};
 pub use rates::{
-    CapFloor, CapFloorKind, FixedRateBond, FloatingRateBond, OisSwap, SwapSide, Swaption,
-    VanillaSwap, ZeroCouponBond,
+    CapFloor, CapFloorKind, FixedRateBond, FloatingRateBond, ForwardRateAgreement, OisSwap,
+    SwapSide, Swaption, VanillaSwap, ZeroCouponBond,
 };
 pub use traits::{EngineError, Instrument, MarketDep, PricingEngine, PricingResult};

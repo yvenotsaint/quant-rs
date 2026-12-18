@@ -4,9 +4,9 @@
 use chrono::NaiveDate;
 use pe_conventions::DayCountConvention;
 use quant_instruments::{
-    CapFloor, CapFloorKind, CashFlow, EngineError, FixedRateBond, FloatingRateBond, IndexSpec,
-    Instrument, Leg, OisSwap, PricingEngine, PricingResult, SwapSide, Swaption, VanillaSwap,
-    ZeroCouponBond,
+    CapFloor, CapFloorKind, CashFlow, EngineError, FixedRateBond, FloatingRateBond,
+    ForwardRateAgreement, IndexSpec, Instrument, Leg, OisSwap, PricingEngine, PricingResult,
+    SwapSide, Swaption, VanillaSwap, ZeroCouponBond,
 };
 use quant_market::MarketContext;
 use quant_models::{swaption_bachelier, swaption_black, SwaptionKind};
@@ -545,5 +545,39 @@ impl PricingEngine<CapFloor> for BachelierCapFloorEngine {
             }
         }
         Ok(PricingResult::from_npv(npv))
+    }
+}
+
+
+/// Discounting Forward Rate Agreement (FRA) engine (standard settlement at `start_date`).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct DiscountingFraEngine;
+
+impl PricingEngine<ForwardRateAgreement> for DiscountingFraEngine {
+    fn price(
+        &self,
+        fra: &ForwardRateAgreement,
+        ctx: &MarketContext,
+    ) -> Result<PricingResult, EngineError> {
+        let val = ctx.valuation_date();
+        if fra.is_expired(val) {
+            return Ok(PricingResult::from_npv(0.0));
+        }
+        let disc = ctx.curve(&fra.discount_curve_id)?;
+        let fwd_curve = ctx.curve(&fra.forward_curve_id)?;
+        let t_s = fra.day_count.year_fraction(val, fra.start_date).max(0.0);
+        let t_e = fra.day_count.year_fraction(val, fra.end_date);
+        let tau = fra.day_count.year_fraction(fra.start_date, fra.end_date);
+        if tau <= 0.0 {
+            return Ok(PricingResult::from_npv(0.0));
+        }
+        let df_fwd_s = fwd_curve.discount_factor(t_s);
+        let df_fwd_e = fwd_curve.discount_factor(t_e).max(1e-30);
+        let fwd_rate = (df_fwd_s / df_fwd_e - 1.0) / tau;
+        let df_disc_s = disc.discount_factor(t_s);
+        let sign = if fra.is_long { 1.0 } else { -1.0 };
+        let npv = sign * fra.notional * (fwd_rate - fra.strike_rate) * tau * df_disc_s
+            / (1.0 + fwd_rate * tau);
+        Ok(PricingResult::from_npv(npv).with_result("forward_rate", fwd_rate))
     }
 }

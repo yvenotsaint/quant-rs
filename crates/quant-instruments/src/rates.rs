@@ -418,3 +418,31 @@ impl Instrument for CapFloor {
         ]
     }
 }
+
+
+/// Forward Rate Agreement (FRA) on a forward rate over `[start_date, end_date]`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ForwardRateAgreement {
+    /// `true` = long FRA (pays fixed `strike_rate`, receives floating forward rate).
+    pub is_long: bool,
+    pub notional: f64,
+    pub strike_rate: f64,
+    pub start_date: NaiveDate,
+    pub end_date: NaiveDate,
+    pub day_count: DayCountConvention,
+    pub discount_curve_id: CurveId,
+    pub forward_curve_id: CurveId,
+}
+
+impl Instrument for ForwardRateAgreement {
+    fn is_expired(&self, valuation_date: NaiveDate) -> bool {
+        valuation_date >= self.end_date
+    }
+
+    fn market_dependencies(&self) -> Vec<MarketDep> {
+        vec![
+            MarketDep::Curve(self.discount_curve_id.clone()),
+            MarketDep::Curve(self.forward_curve_id.clone()),
+        ]
+    }
+}

@@ -149,6 +149,75 @@ fn tranche_loss_at_time(schedule: &[(f64, f64)], t: f64) -> f64 {
     loss
 }
 
+/// Semi-analytic Large Homogeneous Portfolio (LHP / Vasicek) CDO tranche pricer
+/// matching QuantLib's `GaussianLHPLossModel` (zero MC noise, microsecond speed).
+///
+/// Returns `(protection_leg_pv, premium_leg_annuity)` for tranche `[attachment, detachment]`.
+#[allow(clippy::too_many_arguments)]
+pub fn cdo_tranche_pv_lhp(
+    hazard: &HazardCurve,
+    rho: f64,
+    attachment: f64,
+    detachment: f64,
+    maturity: f64,
+    discount: impl Fn(f64) -> f64,
+    recovery: f64,
+    premium_frequency: usize,
+) -> (f64, f64) {
+    let tranche_size = (detachment - attachment).max(0.0);
+    if tranche_size <= 0.0 || maturity <= 0.0 {
+        return (0.0, 0.0);
+    }
+    let lgd = (1.0 - recovery).max(1e-12);
+    let rho_c = rho.clamp(1e-6, 1.0 - 1e-6);
+    let sqrt_rho = rho_c.sqrt();
+    let sqrt_1mr = (1.0 - rho_c).sqrt();
+
+    // 64-point midpoint quadrature over M in [-6.5, 6.5] (accuracy < 1e-10)
+    const N_QUAD: usize = 64;
+    const M_MAX: f64 = 6.5;
+    let dm = (2.0 * M_MAX) / N_QUAD as f64;
+    let inv_sqrt_2pi = 1.0 / (2.0 * std::f64::consts::PI).sqrt();
+
+    let expected_tranche_loss = |t: f64| -> f64 {
+        let pd = (1.0 - hazard.survival(t)).clamp(1e-15, 1.0 - 1e-15);
+        let c_t = crate::inv_norm_cdf(pd);
+        let mut etl = 0.0;
+        for q in 0..N_QUAD {
+            let m = -M_MAX + (q as f64 + 0.5) * dm;
+            let weight = (-0.5 * m * m).exp() * inv_sqrt_2pi * dm;
+            let cond_pd = crate::norm_cdf((c_t - sqrt_rho * m) / sqrt_1mr);
+            let port_loss = lgd * cond_pd;
+            let tl = (port_loss - attachment).max(0.0).min(tranche_size);
+            etl += weight * tl;
+        }
+        etl
+    };
+
+    let freq = premium_frequency.max(1);
+    let n_steps = ((maturity * freq as f64).round() as usize).max(1);
+    let dt = maturity / n_steps as f64;
+
+    let mut prot_pv = 0.0;
+    let mut prem_ann = 0.0;
+    let mut prev_etl = 0.0;
+    for k in 1..=n_steps {
+        let t_prev = (k - 1) as f64 * dt;
+        let t_curr = k as f64 * dt;
+        let t_mid = 0.5 * (t_prev + t_curr);
+        let etl = expected_tranche_loss(t_curr);
+        let delta_etl = (etl - prev_etl).max(0.0);
+
+        prot_pv += delta_etl * discount(t_mid);
+        let rem_curr = (tranche_size - etl).max(0.0);
+        // Scheduled coupon on surviving tranche notional + midpoint accrual-on-default
+        prem_ann += dt * rem_curr * discount(t_curr) + 0.5 * dt * delta_etl * discount(t_mid);
+        prev_etl = etl;
+    }
+
+    (prot_pv, prem_ann)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

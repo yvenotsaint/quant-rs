@@ -610,3 +610,142 @@ impl PricingEngine<EuropeanOption> for McLocalVolEngine {
             .with_result("paths", n))
     }
 }
+
+
+/// 2D Douglas ADI Heston PDE engine for `EuropeanOption` (matching QuantLib `FdHestonVanillaEngine`).
+#[derive(Debug, Clone, Copy)]
+pub struct FdHestonVanillaEngine {
+    pub v0: f64,
+    pub kappa: f64,
+    pub theta: f64,
+    pub sigma_v: f64,
+    pub rho: f64,
+    pub n_s: usize,
+    pub n_v: usize,
+    pub n_t: usize,
+}
+
+impl PricingEngine<EuropeanOption> for FdHestonVanillaEngine {
+    fn price(
+        &self,
+        opt: &EuropeanOption,
+        ctx: &MarketContext,
+    ) -> Result<PricingResult, EngineError> {
+        if opt.is_expired(ctx.valuation_date()) {
+            return Ok(PricingResult::from_npv(0.0));
+        }
+        let spot = ctx.spot(&opt.spot_id)?;
+        let t = opt.day_count.year_fraction(ctx.valuation_date(), opt.expiry);
+        if t <= 0.0 {
+            let intr = match opt.kind {
+                OptionKind::Call => (spot - opt.strike).max(0.0),
+                OptionKind::Put => (opt.strike - spot).max(0.0),
+            };
+            return Ok(PricingResult::from_npv(intr));
+        }
+        let r = ctx.curve(&opt.discount_curve_id)?.zero_rate(t);
+        let q = match &opt.dividend_curve_id {
+            Some(id) => ctx.curve(id)?.zero_rate(t),
+            None => 0.0,
+        };
+        let call = quant_pde::heston_2d::heston_call_pde(
+            quant_pde::heston_2d::HestonPdeParams {
+                s0: spot,
+                v0: self.v0,
+                strike: opt.strike,
+                rate: r - q,
+                kappa: self.kappa,
+                theta: self.theta,
+                sigma_v: self.sigma_v,
+                rho: self.rho,
+                expiry: t,
+            },
+            &quant_pde::heston_2d::HestonGrid {
+                n_spot: self.n_s,
+                n_var: self.n_v,
+                n_time: self.n_t,
+                s_max_mult: 3.0,
+                v_max_mult: 5.0,
+            },
+        )
+        .map_err(|e| EngineError::Numerical(e.to_string()))?
+            * (-q * t).exp();
+        let npv = match opt.kind {
+            OptionKind::Call => call,
+            OptionKind::Put => (call - spot * (-q * t).exp() + opt.strike * (-r * t).exp()).max(0.0),
+        };
+        Ok(PricingResult::from_npv(npv))
+    }
+}
+
+/// 1D Crank-Nicolson FDM barrier option engine (matching QuantLib `FdBlackScholesBarrierEngine`).
+#[derive(Debug, Clone, Copy)]
+pub struct FdBlackScholesBarrierEngine {
+    pub n_price: usize,
+    pub n_time: usize,
+    pub s_max_mult: f64,
+}
+
+impl Default for FdBlackScholesBarrierEngine {
+    fn default() -> Self {
+        Self {
+            n_price: 250,
+            n_time: 250,
+            s_max_mult: 4.0,
+        }
+    }
+}
+
+impl PricingEngine<BarrierOption> for FdBlackScholesBarrierEngine {
+    fn price(
+        &self,
+        opt: &BarrierOption,
+        ctx: &MarketContext,
+    ) -> Result<PricingResult, EngineError> {
+        if opt.is_expired(ctx.valuation_date()) {
+            return Ok(PricingResult::from_npv(0.0));
+        }
+        let (spot, r, q, sigma, t) = extract_option_inputs(
+            &opt.spot_id,
+            &opt.discount_curve_id,
+            &opt.dividend_curve_id,
+            &opt.vol_surface_id,
+            opt.strike,
+            opt.expiry,
+            opt.day_count,
+            ctx,
+        )?;
+        let s_max = opt.strike.max(spot).max(opt.barrier) * self.s_max_mult;
+        let payoff = |s: f64| match opt.kind {
+            OptionKind::Call => (s - opt.strike).max(0.0),
+            OptionKind::Put => (opt.strike - s).max(0.0),
+        };
+        let mut scheme = quant_pde::crank_nicolson::CnScheme::new_with_yield(
+            opt.strike,
+            r,
+            q,
+            sigma,
+            t,
+            self.n_time,
+            self.n_price,
+            s_max,
+            payoff,
+        );
+        let dt = scheme.dt;
+        let obs_dates: Vec<f64> = (0..self.n_time).map(|k| k as f64 * dt).collect();
+        let (signed_barrier, is_knockout) = match opt.barrier_kind {
+            BarrierKind::UpOut => (opt.barrier, true),
+            BarrierKind::UpIn => (opt.barrier, false),
+            BarrierKind::DownOut => (-opt.barrier, true),
+            BarrierKind::DownIn => (-opt.barrier, false),
+        };
+        let (bc_lo, bc_hi) = match opt.kind {
+            OptionKind::Call => (0.0, (s_max - opt.strike).max(0.0)),
+            OptionKind::Put => (opt.strike, 0.0),
+        };
+        scheme
+            .solve_with_barrier(bc_lo, bc_hi, signed_barrier, &obs_dates, is_knockout)
+            .map_err(|e| EngineError::Numerical(e.to_string()))?;
+        Ok(PricingResult::from_npv(scheme.interpolate(spot)))
+    }
+}

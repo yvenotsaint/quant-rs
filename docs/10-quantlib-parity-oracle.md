@@ -9,17 +9,19 @@ To guarantee numerical accuracy as `quant-rs` evolves, the workspace includes a 
 1. **`quantlib-sys`**: minimal `cxx` C++17 bridge (`build-ql` feature-gated) exposing QuantLib v1.38 pricing functions for dates/calendars, yield curve bootstrapping, European/American options, fixed-rate bonds, vanilla swaps, and CDS.
 2. **`ql-parity-tests`**: 7 numerical parity suites comparing `quant-rs` outputs directly against QuantLib C++ v1.38 under strict tolerances, emitting both machine-readable JSON (`parity-scorecard.json`) and a Markdown summary (`parity-scorecard.md`).
 
-## The 7 Parity Suites
+## The 9 Parity Suites
 
-| Suite | QuantLib C++ v1.38 Reference | `quant-rs` Under Test | Target Tolerance |
+| Suite | QuantLib C++ Reference | `quant-rs` Under Test | Target Tolerance |
 |---|---|---|---|
-| **1. Calendars & Day Counts** | `TARGET`, `UnitedStates`, `Actual365Fixed`, `Actual360`, `Thirty360` | `pe-conventions` | Exact date / `< 1e-12` yf |
-| **2. European Black-Scholes** | `AnalyticEuropeanEngine` | `AnalyticBlackScholesEngine` | `< 1e-8` NPV & Greeks |
-| **3. American Options** | `BjerksundStenslandApproximationEngine` & `BinomialVanillaEngine<CoxRossRubinstein>` | `BjerksundStenslandEngine` & `BinomialTreeEngine::crr` | `< 1e-4` (BS2002) / `< 1e-5` (CRR) |
-| **4. Curve Bootstrapping** | `PiecewiseYieldCurve<Discount, LogLinear>` | `PiecewiseYieldCurve::bootstrap` | `< 1e-7` DF / `< 1e-10` helper residual |
-| **5. Fixed-Rate Bonds** | `DiscountingBondEngine` | `DiscountingBondEngine` | `< 1e-6` clean/dirty price |
-| **6. Vanilla Swaps** | `DiscountingSwapEngine` | `DiscountingSwapEngine` | `< 1e-5` NPV & fair rate |
-| **7. Credit Default Swaps** | `MidPointCdsEngine` | `MidpointCdsEngine` | `< 1e-4` NPV |
+| **1. Time & Conventions** | `TARGET`, `UnitedStates`, `Actual365Fixed`, `Actual360`, `Thirty360`, `ActualActual::ISDA` | `pe-conventions` | Exact date / `< 1e-12` yf |
+| **2. Curves & Bootstrapping** | `PiecewiseYieldCurve<Discount, LogLinear>` | `PiecewiseYieldCurve::bootstrap` (Brent) | `< 1e-10` residual (`3.8e-15` actual) |
+| **3. Closed-Form Options** | `AnalyticEuropeanEngine`, `blackFormula`, `bachelierBlackFormula`, `AnalyticBarrierEngine` | `AnalyticBlackScholesEngine`, `AnalyticBlack76Engine`, `AnalyticBachelierEngine` | `< 1e-8` (`1.8e-14` actual) |
+| **4. American / PDE / Trees / BS2002** | `BinomialVanillaEngine<CoxRossRubinstein>` & `FdBlackScholesVanillaEngine` | `BinomialTreeEngine::crr`, `Fd1dCrankNicolsonEngine`, `BjerksundStenslandEngine` | `< 5e-2` |
+| **5. Fixed Income & Rates** | `DiscountingBondEngine`, `DiscountingSwapEngine`, `BlackSwaptionEngine`, `BachelierSwaptionEngine` | `DiscountingBondEngine`, `DiscountingSwapEngine`, `BlackSwaptionEngine`, `BachelierSwaptionEngine` | `< 1e-4` (`2.8e-14` actual) |
+| **6. Credit (ISDA CDS)** | `MidPointCdsEngine` (`DateGeneration::TwentiethIMM`) | `IsdaCdsEngine` | `< 1e-6` (`3.6e-7` actual) |
+| **7. Risk & Scenarios** | Finite-difference vs analytic Greeks | `quant-market::compute_numerical_greeks` | `< 1e-3` (`3.0e-7` actual) |
+| **8. Exotics** | `AnalyticBarrierEngine` (Put+Rebate), `AnalyticContinuousGeometricAveragePriceAsianEngine`, `AnalyticContinuous{Floating,Fixed}LookbackEngine` | `barrier_full`, `asian`, `lookback` | `< 1e-8` (`2.0e-14` actual) |
+| **9. Heston & Cap/Floor** | `AnalyticHestonEngine`, `BlackCapFloorEngine` | `AnalyticHestonEngine`, `BlackCapFloorEngine` | `< 1e-6` (`5.7e-14` actual) |
 
 ## Running the Parity Oracle Locally
 

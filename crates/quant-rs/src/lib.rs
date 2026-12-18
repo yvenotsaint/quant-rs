@@ -74,15 +74,16 @@ pub mod prelude {
         AnalyticBachelierEngine, AnalyticBlack76Engine, AnalyticBlackScholesEngine,
         AnalyticHestonEngine, BachelierCapFloorEngine, BachelierSwaptionEngine, BinomialTreeEngine,
         BinomialTreeKind, BjerksundStenslandEngine, BlackCapFloorEngine, BlackSwaptionEngine,
-        DiscountingBondEngine, DiscountingSwapEngine, Fd1dCrankNicolsonEngine, IsdaCdsEngine,
+        DiscountingBondEngine, DiscountingFraEngine, DiscountingSwapEngine,
+        Fd1dCrankNicolsonEngine, FdBlackScholesBarrierEngine, FdHestonVanillaEngine, IsdaCdsEngine,
         McGbmEngine, McLocalVolEngine, MidpointCdsEngine, PayoffDslMcEngine,
     };
     pub use quant_instruments::{
         AmericanOption, BarrierKind, BarrierOption, CapFloor, CapFloorKind, CashFlow,
         CreditDefaultSwap, DigitalOption, EngineError, EuropeanOption, FixedRateBond,
-        FloatingRateBond, IndexSpec, Instrument, Leg, MarketDep, OisSwap, PricingEngine,
-        PricingResult, ProtectionSide, StructuredNote, SwapSide, Swaption, VanillaSwap,
-        ZeroCouponBond,
+        FloatingRateBond, ForwardRateAgreement, IndexSpec, Instrument, Leg, MarketDep, OisSwap,
+        PricingEngine, PricingResult, ProtectionSide, StructuredNote, SwapSide, Swaption,
+        VanillaSwap, ZeroCouponBond,
     };
     pub use quant_market::{
         compute_numerical_greeks, BucketKernel, BumpSpec, CorrelationId, CorrelationMatrix,
