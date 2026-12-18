@@ -15,9 +15,11 @@ use crate::ConventionError;
 pub enum DayCountConvention {
     /// Actual/360 (money-market, USD/EUR swaps float legs).
     Act360,
-    /// Actual/365 Fixed (MOEX OFZ, UK Gilts, default internal time basis).
+    /// Actual/365 Fixed (RU/MOEX bonds, UK Gilts, default internal time basis).
     #[default]
     Act365F,
+    /// Actual/365.25 (leap-averaged basis used by some sovereign/corporate schedules).
+    Act36525,
     /// Actual/Actual ICMA (ISMA-99, Eurozone sovereigns and fixed-coupon schedules).
     ActActIcma,
     /// Actual/Actual ISDA (splits across leap and non-leap calendar years).
@@ -46,16 +48,19 @@ impl DayCountConvention {
             | "ACTUAL/365FIXED" | "ACT365F" | "ACT365" | "ACTUAL365F" | "A/365F" | "A/365" => {
                 Ok(Self::Act365F)
             }
+            "ACT/365.25" | "ACTUAL/365.25" | "ACT365.25" | "ACT36525" | "A/365.25" => {
+                Ok(Self::Act36525)
+            }
             "ACT/ACTICMA" | "ACT/ACT" | "ACTUAL/ACTUAL" | "ACTUAL/ACTUALICMA" | "ACTACTICMA"
             | "ISMA" | "ICMA" | "ACT/ACTISMA" => Ok(Self::ActActIcma),
             "ACT/ACTISDA" | "ACTUAL/ACTUALISDA" | "ACTACTISDA" | "ACTACT" => Ok(Self::ActActIsda),
             "30/360" | "30/360US" | "30/360BONDBASIS" | "30/360ISDA" | "THIRTY360" | "30360"
             | "US30/360" => Ok(Self::Thirty360),
-            "30E/360" | "30E/360EUROBONDBASIS" | "EUROBONDBASIS" | "30E360" => {
-                Ok(Self::ThirtyE360)
-            }
+            "30E/360" | "30E/360EUROBONDBASIS" | "EUROBONDBASIS" | "30E360" => Ok(Self::ThirtyE360),
             "BUS/252" | "BUSINESS/252" | "BUS252" => Ok(Self::Bus252),
-            _ => Err(ConventionError::UnsupportedDayCount(label.trim().to_string())),
+            _ => Err(ConventionError::UnsupportedDayCount(
+                label.trim().to_string(),
+            )),
         }
     }
 
@@ -63,6 +68,7 @@ impl DayCountConvention {
         match self {
             Self::Act360 => "ACT/360",
             Self::Act365F => "ACT/365F",
+            Self::Act36525 => "ACT/365.25",
             Self::ActActIcma => "ACT/ACT ICMA",
             Self::ActActIsda => "ACT/ACT ISDA",
             Self::Thirty360 => "30/360",
@@ -90,6 +96,7 @@ impl DayCountConvention {
         match self {
             Self::Act360 => (end - start).num_days() as f64 / 360.0,
             Self::Act365F => (end - start).num_days() as f64 / 365.0,
+            Self::Act36525 => (end - start).num_days() as f64 / 365.25,
             Self::ActActIsda => act_act_isda(start, end),
             Self::ActActIcma => act_act_icma_notional(start, end),
             Self::Thirty360 => thirty_360_us(start, end),
@@ -169,12 +176,20 @@ pub fn act_act_isda(start: NaiveDate, end: NaiveDate) -> f64 {
     while cur.year() < end.year() {
         let next_jan1 = NaiveDate::from_ymd_opt(cur.year() + 1, 1, 1).expect("valid year");
         let seg_end = end.min(next_jan1);
-        let denom = if is_leap_year(cur.year()) { 366.0 } else { 365.0 };
+        let denom = if is_leap_year(cur.year()) {
+            366.0
+        } else {
+            365.0
+        };
         total += (seg_end - cur).num_days() as f64 / denom;
         cur = seg_end;
     }
     if cur < end {
-        let denom = if is_leap_year(cur.year()) { 366.0 } else { 365.0 };
+        let denom = if is_leap_year(cur.year()) {
+            366.0
+        } else {
+            365.0
+        };
         total += (end - cur).num_days() as f64 / denom;
     }
     total
@@ -345,8 +360,12 @@ mod tests {
     fn act360_and_act365f_exact() {
         let start = d(2026, 1, 1);
         let end = d(2026, 7, 1); // 181 days
-        assert!((DayCountConvention::Act360.year_fraction(start, end) - 181.0 / 360.0).abs() < 1e-12);
-        assert!((DayCountConvention::Act365F.year_fraction(start, end) - 181.0 / 365.0).abs() < 1e-12);
+        assert!(
+            (DayCountConvention::Act360.year_fraction(start, end) - 181.0 / 360.0).abs() < 1e-12
+        );
+        assert!(
+            (DayCountConvention::Act365F.year_fraction(start, end) - 181.0 / 365.0).abs() < 1e-12
+        );
         assert_eq!(DayCountConvention::Act360.year_fraction(end, start), 0.0);
     }
 
@@ -357,7 +376,10 @@ mod tests {
         // 184 days in 2023 (365) + 366 days in 2024 (366)
         let expected = 184.0 / 365.0 + 366.0 / 366.0;
         let got = DayCountConvention::ActActIsda.year_fraction(start, end);
-        assert!((got - expected).abs() < 1e-12, "got={got}, expected={expected}");
+        assert!(
+            (got - expected).abs() < 1e-12,
+            "got={got}, expected={expected}"
+        );
     }
 
     #[test]
@@ -445,8 +467,11 @@ mod tests {
         // 5 business days in a non-holiday week => 5/252
         let mon = d(2026, 5, 18);
         let next_mon = d(2026, 5, 25);
-        let yf = DayCountConvention::Bus252
-            .year_fraction_with_calendar(mon, next_mon, FinancialCalendar::Moex);
+        let yf = DayCountConvention::Bus252.year_fraction_with_calendar(
+            mon,
+            next_mon,
+            FinancialCalendar::Moex,
+        );
         assert!((yf - 5.0 / 252.0).abs() < 1e-12);
 
         // bond_cashflows::year_fraction delegates cleanly to production day_count (leap year exact 1.0)

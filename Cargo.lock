@@ -858,8 +858,11 @@ dependencies = [
 name = "quant-rates-models"
 version = "0.1.0"
 dependencies = [
+ "chrono",
+ "pe-conventions",
  "quant-curves",
  "quant-models",
+ "quant-surfaces",
  "rand",
  "rand_distr",
  "serde",

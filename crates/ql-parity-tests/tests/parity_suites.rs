@@ -480,3 +480,160 @@ fn run_all_seven_parity_suites_and_emit_scorecard() {
         );
     }
 }
+
+#[test]
+fn stage5_expanded_parity_and_correctness_gates() {
+    use chrono::NaiveDate;
+    use pe_conventions::{DayCountConvention, FinancialCalendar};
+    use quant_curves::{Curve, FlatCurve, PiecewiseYieldCurve, RateHelper};
+    use quant_engines::{
+        AnalyticBlackScholesEngine, BinomialTreeEngine, Fd1dCrankNicolsonEngine,
+    };
+    use quant_instruments::{
+        AmericanOption, BarrierKind, BarrierOption, EuropeanOption, PricingEngine,
+    };
+    use quant_market::{CurveId, MarketContext, SpotId, VolSurfaceId};
+    use quant_models::{bachelier, black_76, OptionKind};
+    use quant_surfaces::local_vol::LocalVolSurface;
+    use quant_surfaces::FlatVol;
+    use std::sync::Arc;
+
+    // 1. Black-76 analytic theta vs central finite-difference theta (verifies +r*price sign).
+    let dt = 1e-4;
+    let b76_mid = black_76(OptionKind::Call, 100.0, 100.0, 0.05, 0.25, 1.0).unwrap();
+    let b76_up = black_76(OptionKind::Call, 100.0, 100.0, 0.05, 0.25, 1.0 + dt).unwrap();
+    let b76_dn = black_76(OptionKind::Call, 100.0, 100.0, 0.05, 0.25, 1.0 - dt).unwrap();
+    let fd_theta_b76 = -(b76_up.price - b76_dn.price) / (2.0 * dt);
+    assert!(
+        (b76_mid.theta - fd_theta_b76).abs() < 1e-5,
+        "Black-76 theta mismatch: analytic={} fd={}",
+        b76_mid.theta,
+        fd_theta_b76
+    );
+
+    // 2. Bachelier analytic theta vs central finite-difference theta.
+    let bach_mid = bachelier(OptionKind::Call, 0.03, 0.035, 0.04, 0.008, 1.0).unwrap();
+    let bach_up = bachelier(OptionKind::Call, 0.03, 0.035, 0.04, 0.008, 1.0 + dt).unwrap();
+    let bach_dn = bachelier(OptionKind::Call, 0.03, 0.035, 0.04, 0.008, 1.0 - dt).unwrap();
+    let fd_theta_bach = -(bach_up.price - bach_dn.price) / (2.0 * dt);
+    assert!(
+        (bach_mid.theta - fd_theta_bach).abs() < 1e-6,
+        "Bachelier theta mismatch: analytic={} fd={}",
+        bach_mid.theta,
+        fd_theta_bach
+    );
+
+    // 3. PDE European & American with dividend yield q = 0.03 matches Analytic BS / CRR tree.
+    let d0 = NaiveDate::from_ymd_opt(2026, 1, 1).unwrap();
+    let expiry = NaiveDate::from_ymd_opt(2027, 1, 1).unwrap();
+    let ctx = MarketContext::new(d0)
+        .with_spot("EQ", 100.0)
+        .with_curve("R", Arc::new(FlatCurve::new(0.05)))
+        .with_curve("Q", Arc::new(FlatCurve::new(0.03)))
+        .with_vol_surface("V", Arc::new(FlatVol { sigma: 0.20 }));
+    let eu = EuropeanOption {
+        kind: OptionKind::Call,
+        strike: 100.0,
+        expiry,
+        day_count: DayCountConvention::Act365F,
+        spot_id: SpotId::from("EQ"),
+        discount_curve_id: CurveId::from("R"),
+        dividend_curve_id: Some(CurveId::from("Q")),
+        vol_surface_id: VolSurfaceId::from("V"),
+    };
+    let bs_px = AnalyticBlackScholesEngine.price(&eu, &ctx).unwrap().npv;
+    let pde_px = Fd1dCrankNicolsonEngine::default().price(&eu, &ctx).unwrap().npv;
+    assert!(
+        (bs_px - pde_px).abs() < 0.05,
+        "PDE with q=0.03 mismatch: bs={bs_px} pde={pde_px}"
+    );
+
+    let am = AmericanOption {
+        kind: OptionKind::Put,
+        strike: 100.0,
+        expiry,
+        day_count: DayCountConvention::Act365F,
+        spot_id: SpotId::from("EQ"),
+        discount_curve_id: CurveId::from("R"),
+        dividend_curve_id: Some(CurveId::from("Q")),
+        vol_surface_id: VolSurfaceId::from("V"),
+    };
+    let crr_px = BinomialTreeEngine::crr(400).price(&am, &ctx).unwrap().npv;
+    let pde_am_px = Fd1dCrankNicolsonEngine::default().price(&am, &ctx).unwrap().npv;
+    assert!(
+        (crr_px - pde_am_px).abs() < 0.08,
+        "American PDE with q=0.03 mismatch: crr={crr_px} pde={pde_am_px}"
+    );
+
+    // 4. 0-DTE option returns intrinsic value (not 0.0) and BarrierOption includes rebate.
+    let ctx_0dte = MarketContext::new(expiry)
+        .with_spot("EQ", 110.0)
+        .with_curve("R", Arc::new(FlatCurve::new(0.05)))
+        .with_curve("Q", Arc::new(FlatCurve::new(0.03)))
+        .with_vol_surface("V", Arc::new(FlatVol { sigma: 0.20 }));
+    let px_0dte = AnalyticBlackScholesEngine.price(&eu, &ctx_0dte).unwrap().npv;
+    assert!((px_0dte - 10.0).abs() < 1e-12, "0-DTE ITM call should be 10.0, got {px_0dte}");
+
+    let barrier_no_rebate = BarrierOption {
+        kind: OptionKind::Call,
+        barrier_kind: BarrierKind::DownOut,
+        strike: 100.0,
+        barrier: 90.0,
+        rebate: 0.0,
+        expiry,
+        day_count: DayCountConvention::Act365F,
+        spot_id: SpotId::from("EQ"),
+        discount_curve_id: CurveId::from("R"),
+        dividend_curve_id: Some(CurveId::from("Q")),
+        vol_surface_id: VolSurfaceId::from("V"),
+    };
+    let mut barrier_with_rebate = barrier_no_rebate.clone();
+    barrier_with_rebate.rebate = 5.0;
+    let p_no_reb = AnalyticBlackScholesEngine.price(&barrier_no_rebate, &ctx).unwrap().npv;
+    let p_reb = AnalyticBlackScholesEngine.price(&barrier_with_rebate, &ctx).unwrap().npv;
+    assert!(p_reb > p_no_reb + 0.5, "Barrier rebate should increase PV: {p_no_reb} vs {p_reb}");
+
+    // 5. PiecewiseYieldCurve rejects duplicate maturities and bootstraps clean curve.
+    let dup = PiecewiseYieldCurve::bootstrap(
+        d0,
+        DayCountConvention::Act365F,
+        &[
+            RateHelper::Deposit { tenor_years: 0.5, rate: 0.05 },
+            RateHelper::Deposit { tenor_years: 0.5, rate: 0.05 },
+        ],
+    );
+    assert!(dup.is_err(), "duplicate maturity must be rejected");
+
+    let curve = PiecewiseYieldCurve::bootstrap(
+        d0,
+        DayCountConvention::Act365F,
+        &[
+            RateHelper::Deposit { tenor_years: 0.5, rate: 0.05 },
+            RateHelper::Swap { tenor_years: 2.0, par_rate: 0.055, fixed_freq: 2 },
+        ],
+    )
+    .unwrap();
+    assert!((curve.discount_factor(0.5) - 1.0 / (1.0 + 0.05 * 0.5)).abs() < 1e-10);
+
+    // 6. ActActIcma with explicit period + MOEX/USNY/CNBE calendars + Dupire skewed surface.
+    let icma = DayCountConvention::ActActIcma.year_fraction_with_period(
+        NaiveDate::from_ymd_opt(2026, 1, 1).unwrap(),
+        NaiveDate::from_ymd_opt(2026, 4, 1).unwrap(),
+        Some(NaiveDate::from_ymd_opt(2026, 1, 1).unwrap()),
+        Some(NaiveDate::from_ymd_opt(2026, 7, 1).unwrap()),
+        Some(2),
+    );
+    assert!((icma - 90.0 / (2.0 * 181.0)).abs() < 1e-12);
+    assert!(!FinancialCalendar::Moex.is_business_day(NaiveDate::from_ymd_opt(2026, 1, 1).unwrap()));
+    assert!(!FinancialCalendar::Cnbe.is_business_day(NaiveDate::from_ymd_opt(2026, 10, 1).unwrap()));
+
+    let expiries = vec![0.25, 0.5, 1.0, 2.0];
+    let strikes = vec![80.0, 90.0, 100.0, 110.0, 120.0];
+    let skewed_vols: Vec<Vec<f64>> = expiries
+        .iter()
+        .map(|_| strikes.iter().map(|&k| 0.20 - 0.001 * (k - 100.0)).collect())
+        .collect();
+    let lvs = LocalVolSurface::new(expiries, strikes, skewed_vols, 100.0);
+    let lv = lvs.local_vol(100.0, 1.0);
+    assert!(lv.is_finite() && lv > 0.15 && lv < 0.25, "Dupire skewed local vol={lv}");
+}

@@ -22,6 +22,8 @@ pub enum FinancialCalendar {
     Gblo,
     /// Eurosystem TARGET2 settlement calendar.
     Target2,
+    /// China Interbank / CFETS Beijing (CNBE) settlement calendar (for MOEX CNY/RUB).
+    Cnbe,
     /// Weekends-only calendar (Saturday/Sunday non-business).
     #[default]
     WeekendsOnly,
@@ -43,6 +45,7 @@ impl FinancialCalendar {
             "NYSE" => Ok(Self::Nyse),
             "GBLO" | "LSE" | "LON" | "UK" | "GBP" => Ok(Self::Gblo),
             "TARGET2" | "TARGET" | "EUTA" | "EUR" => Ok(Self::Target2),
+            "CNBE" | "CFETS" | "CN" | "CNY" | "CNH" => Ok(Self::Cnbe),
             "WEEKENDS" | "WEEKENDSONLY" | "NONE" | "CALENDAR" => Ok(Self::WeekendsOnly),
             "CRYPTO" | "24X7" | "247" => Ok(Self::Crypto),
             _ => Err(ConventionError::UnsupportedCalendar(code.trim().to_string())),
@@ -56,6 +59,7 @@ impl FinancialCalendar {
             Self::Nyse => "NYSE",
             Self::Gblo => "GBLO",
             Self::Target2 => "TARGET2",
+            Self::Cnbe => "CNBE",
             Self::WeekendsOnly => "WEEKENDS",
             Self::Crypto => "CRYPTO",
         }
@@ -132,6 +136,7 @@ impl HolidayCalendar for FinancialCalendar {
             Self::Nyse => is_nyse_holiday(date),
             Self::Gblo => is_gblo_holiday(date),
             Self::Target2 => is_target2_holiday(date),
+            Self::Cnbe => is_cnbe_holiday(date),
             Self::WeekendsOnly | Self::Crypto => false,
         }
     }
@@ -142,6 +147,42 @@ impl HolidayCalendar for FinancialCalendar {
             Self::Crypto => false,
             _ => matches!(date.weekday(), Weekday::Sat | Weekday::Sun),
         }
+    }
+}
+
+/// Joint settlement calendar across multiple financial centers (e.g. MOEX + CNBE
+/// for CNY/RUB TOM/SPT, MOEX + USNY for USD/RUB). A date is a holiday if ANY
+/// constituent calendar marks it as a holiday or weekend.
+#[derive(Debug, Clone)]
+pub struct JointCalendar {
+    pub calendars: Vec<FinancialCalendar>,
+}
+
+impl JointCalendar {
+    pub fn new(calendars: Vec<FinancialCalendar>) -> Self {
+        Self { calendars }
+    }
+
+    pub fn moex_cny() -> Self {
+        Self::new(vec![FinancialCalendar::Moex, FinancialCalendar::Cnbe])
+    }
+
+    pub fn moex_usd() -> Self {
+        Self::new(vec![FinancialCalendar::Moex, FinancialCalendar::Usny])
+    }
+
+    pub fn moex_eur() -> Self {
+        Self::new(vec![FinancialCalendar::Moex, FinancialCalendar::Target2])
+    }
+}
+
+impl HolidayCalendar for JointCalendar {
+    fn is_holiday(&self, date: NaiveDate) -> bool {
+        self.calendars.iter().any(|c| c.is_holiday(date))
+    }
+
+    fn is_weekend(&self, date: NaiveDate) -> bool {
+        self.calendars.iter().any(|c| c.is_weekend(date))
     }
 }
 
@@ -327,6 +368,14 @@ fn is_moex_holiday(date: NaiveDate) -> bool {
     )
 }
 
+/// Fixed statutory China (CFETS / Beijing) public holidays.
+/// Lunar holidays (Spring Festival, Qingming, Dragon Boat, Mid-Autumn) should
+/// be layered via `CustomCalendar` or DB `calendar.holiday` rows.
+fn is_cnbe_holiday(date: NaiveDate) -> bool {
+    let (m, d) = (date.month(), date.day());
+    matches!((m, d), (1, 1) | (5, 1..=3) | (10, 1..=7))
+}
+
 fn is_target2_holiday(date: NaiveDate) -> bool {
     let y = date.year();
     let (m, d) = (date.month(), date.day());
@@ -436,6 +485,31 @@ fn is_gblo_holiday(date: NaiveDate) -> bool {
         || date == summer
         || date == xmas_obs
         || date == boxing_obs
+}
+
+#[cfg(test)]
+mod moex_fx_calendar_tests {
+    use super::*;
+
+    #[test]
+    fn cnbe_and_joint_moex_cny_skip_both_national_holidays() {
+        let joint = JointCalendar::moex_cny();
+        // Oct 1, 2026 (Thursday) is China National Day (CNBE holiday, open in MOEX)
+        let cn_national_day = NaiveDate::from_ymd_opt(2026, 10, 1).unwrap();
+        assert!(FinancialCalendar::Cnbe.is_holiday(cn_national_day));
+        assert!(!FinancialCalendar::Moex.is_holiday(cn_national_day));
+        assert!(!joint.is_business_day(cn_national_day));
+
+        // Nov 4, 2026 (Wednesday) is Russia Unity Day (MOEX holiday, open in CNBE)
+        let ru_unity_day = NaiveDate::from_ymd_opt(2026, 11, 4).unwrap();
+        assert!(FinancialCalendar::Moex.is_holiday(ru_unity_day));
+        assert!(!FinancialCalendar::Cnbe.is_holiday(ru_unity_day));
+        assert!(!joint.is_business_day(ru_unity_day));
+
+        // Normal business day Dec 10, 2026 (Thursday) is open in both
+        let open_day = NaiveDate::from_ymd_opt(2026, 12, 10).unwrap();
+        assert!(joint.is_business_day(open_day));
+    }
 }
 
 #[cfg(test)]

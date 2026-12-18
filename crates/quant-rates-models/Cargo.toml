@@ -11,6 +11,9 @@ path = "src/lib.rs"
 [dependencies]
 quant-curves      = { path = "../quant-curves" }
 quant-models      = { path = "../quant-models" }
+quant-surfaces    = { path = "../quant-surfaces" }
+pe-conventions    = { path = "../pe-conventions" }
+chrono            = { workspace = true }
 serde             = { workspace = true }
 thiserror         = { workspace = true }
 rand              = "0.8"

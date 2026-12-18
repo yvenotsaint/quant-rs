@@ -43,6 +43,27 @@ impl Frequency {
             Self::Weekly | Self::Zero => None,
         }
     }
+
+    pub fn from_code(code: &str) -> Result<Self, ConventionError> {
+        let norm: String = code
+            .trim()
+            .to_ascii_uppercase()
+            .chars()
+            .filter(|c| !c.is_whitespace() && *c != '_' && *c != '-')
+            .collect();
+        match norm.as_str() {
+            "ANNUAL" | "1Y" | "1" | "PA" | "A" => Ok(Self::Annual),
+            "SEMIANNUAL" | "SEMI" | "6M" | "2" | "SA" => Ok(Self::Semiannual),
+            "QUARTERLY" | "QTR" | "3M" | "4" | "Q" => Ok(Self::Quarterly),
+            "MONTHLY" | "MO" | "1M" | "12" | "M" => Ok(Self::Monthly),
+            "WEEKLY" | "1W" | "52" | "W" => Ok(Self::Weekly),
+            "ZERO" | "ONCE" | "BULLET" | "0" => Ok(Self::Zero),
+            _ => Err(ConventionError::InvalidSchedule(format!(
+                "unsupported frequency: {}",
+                code.trim()
+            ))),
+        }
+    }
 }
 
 /// Stub generation rule when `(effective, termination)` is not an exact multiple of `Frequency`.
@@ -58,6 +79,27 @@ pub enum StubRule {
     ShortFinal,
     /// Roll forward from effective; merge short final stub into previous full period.
     LongFinal,
+}
+
+impl StubRule {
+    pub fn from_code(code: &str) -> Result<Self, ConventionError> {
+        let norm: String = code
+            .trim()
+            .to_ascii_uppercase()
+            .chars()
+            .filter(|c| !c.is_whitespace() && *c != '_' && *c != '-')
+            .collect();
+        match norm.as_str() {
+            "" | "SHORTINITIAL" | "SHORTFRONT" | "SHORTSTART" | "DEFAULT" => Ok(Self::ShortInitial),
+            "LONGINITIAL" | "LONGFRONT" | "LONGSTART" => Ok(Self::LongInitial),
+            "SHORTFINAL" | "SHORTBACK" | "SHORTEND" => Ok(Self::ShortFinal),
+            "LONGFINAL" | "LONGBACK" | "LONGEND" => Ok(Self::LongFinal),
+            _ => Err(ConventionError::InvalidSchedule(format!(
+                "unsupported stub rule: {}",
+                code.trim()
+            ))),
+        }
+    }
 }
 
 /// One adjusted coupon / swap accrual period.
@@ -236,6 +278,168 @@ pub fn flat_float_fixings(n: usize, fixing: f64) -> Vec<f64> {
     vec![fixing; n]
 }
 
+/// One adjusted floating-leg period with fixing and observation-shift dates.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FloatingSchedulePeriod {
+    pub unadjusted_start: NaiveDate,
+    pub unadjusted_end: NaiveDate,
+    pub accrual_start: NaiveDate,
+    pub accrual_end: NaiveDate,
+    pub payment_date: NaiveDate,
+    pub fixing_date: NaiveDate,
+    pub observation_start: NaiveDate,
+    pub observation_end: NaiveDate,
+    pub accrual_fraction: f64,
+}
+
+/// Generate a dated, calendar-adjusted floating-leg schedule with fixing lag
+/// (typically `<= 0`, e.g. `-2` business days before accrual start) and
+/// observation shift (for OIS compounded/averaged methods like RUONIA/SOFR).
+#[allow(clippy::too_many_arguments)]
+pub fn generate_floating_schedule<C: HolidayCalendar + ?Sized>(
+    effective: NaiveDate,
+    termination: NaiveDate,
+    frequency: Frequency,
+    calendar: &C,
+    roll: RollConvention,
+    day_count: DayCountConvention,
+    stub: StubRule,
+    payment_lag_days: i32,
+    fixing_lag_days: i32,
+    observation_shift_days: i32,
+) -> Result<Vec<FloatingSchedulePeriod>, ConventionError> {
+    let base = generate_dated_schedule(
+        effective,
+        termination,
+        frequency,
+        calendar,
+        roll,
+        day_count,
+        stub,
+        payment_lag_days,
+    )?;
+    let obs_shift = -observation_shift_days.abs();
+    let fix_shift = if fixing_lag_days > 0 {
+        -fixing_lag_days
+    } else {
+        fixing_lag_days
+    };
+    let out = base
+        .into_iter()
+        .map(|p| {
+            let fixing_date = if fix_shift == 0 {
+                p.accrual_start
+            } else {
+                crate::calendars::shift_business_days(p.accrual_start, fix_shift, calendar)
+            };
+            let observation_start = if obs_shift == 0 {
+                p.accrual_start
+            } else {
+                crate::calendars::shift_business_days(p.accrual_start, obs_shift, calendar)
+            };
+            let observation_end = if obs_shift == 0 {
+                p.accrual_end
+            } else {
+                crate::calendars::shift_business_days(p.accrual_end, obs_shift, calendar)
+            };
+            FloatingSchedulePeriod {
+                unadjusted_start: p.unadjusted_start,
+                unadjusted_end: p.unadjusted_end,
+                accrual_start: p.accrual_start,
+                accrual_end: p.accrual_end,
+                payment_date: p.payment_date,
+                fixing_date,
+                observation_start,
+                observation_end,
+                accrual_fraction: p.accrual_fraction,
+            }
+        })
+        .collect();
+    Ok(out)
+}
+
+/// One exercise / termination opportunity with its business-day-shifted notice date.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExerciseScheduleDate {
+    /// Notice / decision date (`shift_business_days(exercise_date, -notice_period_days, calendar)`).
+    pub notice_date: NaiveDate,
+    /// Effective termination / swap-entry date.
+    pub exercise_date: NaiveDate,
+}
+
+/// Generate dated exercise & notice dates for a Bermudan/European/American option window.
+///
+/// * If `explicit_dates` is non-empty, adjusts each date on `calendar` and applies `-notice_period_days`.
+/// * Otherwise generates a regular schedule from `first_exercise_date` to `last_exercise_date`
+///   at `frequency` (or returns `[first_exercise_date, last_exercise_date]` endpoints if `frequency == Frequency::Zero`).
+#[allow(clippy::too_many_arguments)]
+pub fn generate_exercise_schedule<C: HolidayCalendar + ?Sized>(
+    first_exercise_date: NaiveDate,
+    last_exercise_date: NaiveDate,
+    frequency: Frequency,
+    calendar: &C,
+    roll: RollConvention,
+    notice_period_days: i32,
+    explicit_dates: &[NaiveDate],
+) -> Result<Vec<ExerciseScheduleDate>, ConventionError> {
+    let notice_shift = -notice_period_days.abs();
+    let to_pair = |raw: NaiveDate| -> ExerciseScheduleDate {
+        let exercise_date = adjust_date(raw, roll, calendar);
+        let notice_date = if notice_shift == 0 {
+            exercise_date
+        } else {
+            crate::calendars::shift_business_days(exercise_date, notice_shift, calendar)
+        };
+        ExerciseScheduleDate {
+            notice_date,
+            exercise_date,
+        }
+    };
+
+    if !explicit_dates.is_empty() {
+        let mut out: Vec<ExerciseScheduleDate> = explicit_dates.iter().copied().map(to_pair).collect();
+        out.sort_by_key(|e| e.exercise_date);
+        out.dedup_by_key(|e| e.exercise_date);
+        return Ok(out);
+    }
+
+    if last_exercise_date < first_exercise_date {
+        return Err(ConventionError::InvalidSchedule(
+            "last_exercise_date must be on or after first_exercise_date".into(),
+        ));
+    }
+
+    if first_exercise_date == last_exercise_date || frequency == Frequency::Zero {
+        let mut out = vec![to_pair(first_exercise_date)];
+        if last_exercise_date > first_exercise_date {
+            out.push(to_pair(last_exercise_date));
+        }
+        return Ok(out);
+    }
+
+    let mut dates = Vec::new();
+    let mut cur = first_exercise_date;
+    let mut guard = 0usize;
+    while cur <= last_exercise_date && guard < 10_000 {
+        dates.push(to_pair(cur));
+        cur = match frequency.months_step() {
+            Some(m) => {
+                let raw = add_months_clamped(cur, m);
+                if roll == RollConvention::EndOfMonth && is_eom(cur) {
+                    let max_d = days_in_month(raw.year(), raw.month());
+                    NaiveDate::from_ymd_opt(raw.year(), raw.month(), max_d).unwrap_or(raw)
+                } else {
+                    raw
+                }
+            }
+            None => cur + Duration::days(7),
+        };
+        guard += 1;
+    }
+    dates.dedup_by_key(|e| e.exercise_date);
+    Ok(dates)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -298,5 +502,51 @@ mod tests {
         assert_eq!(sched.len(), 3);
         assert_eq!(sched.last().unwrap().unadjusted_end, d(2026, 11, 1));
         assert!(sched.last().unwrap().payment_date > sched.last().unwrap().accrual_end);
+    }
+
+    #[test]
+    fn floating_schedule_applies_fixing_lag_and_observation_shift_on_moex() {
+        let sched = generate_floating_schedule(
+            d(2026, 6, 1),
+            d(2027, 6, 1),
+            Frequency::Quarterly,
+            &FinancialCalendar::Moex,
+            RollConvention::ModifiedFollowing,
+            DayCountConvention::Act365F,
+            StubRule::ShortInitial,
+            1,
+            -2,
+            2,
+        )
+        .unwrap();
+        assert_eq!(sched.len(), 4);
+        for p in &sched {
+            assert!(p.fixing_date < p.accrual_start);
+            assert!(p.observation_start < p.accrual_start);
+            assert!(p.observation_end < p.accrual_end);
+            assert!(p.payment_date > p.accrual_end);
+            assert!(FinancialCalendar::Moex.is_business_day(p.fixing_date));
+            assert!(FinancialCalendar::Moex.is_business_day(p.payment_date));
+        }
+    }
+
+    #[test]
+    fn exercise_schedule_shifts_notice_dates_by_business_days() {
+        let ex = generate_exercise_schedule(
+            d(2026, 12, 1),
+            d(2028, 6, 1),
+            Frequency::Semiannual,
+            &FinancialCalendar::Moex,
+            RollConvention::ModifiedFollowing,
+            5,
+            &[],
+        )
+        .unwrap();
+        assert_eq!(ex.len(), 4);
+        for e in &ex {
+            assert!(e.notice_date < e.exercise_date);
+            assert!(FinancialCalendar::Moex.is_business_day(e.notice_date));
+            assert!(FinancialCalendar::Moex.is_business_day(e.exercise_date));
+        }
     }
 }

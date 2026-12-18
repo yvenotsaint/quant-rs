@@ -39,6 +39,7 @@ pub use day_count::{
     thirty_360_us, thirty_e_360, year_fraction, year_fraction_act365f, DayCountConvention,
 };
 pub use schedule::{
-    equal_payment_schedules, flat_float_fixings, fra_schedule, generate_dated_schedule, Frequency,
-    SchedulePeriod, StubRule,
+    equal_payment_schedules, flat_float_fixings, fra_schedule, generate_dated_schedule,
+    generate_exercise_schedule, generate_floating_schedule, ExerciseScheduleDate,
+    FloatingSchedulePeriod, Frequency, SchedulePeriod, StubRule,
 };
