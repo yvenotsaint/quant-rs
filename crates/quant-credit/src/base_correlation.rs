@@ -21,6 +21,8 @@ pub struct BaseCorrelationConfig {
     pub seed: u64,
     pub max_iter: usize,
     pub tol: f64,
+    /// Contractual running spread on the tranche (default 500 bps = 0.05).
+    pub running_spread: f64,
 }
 
 impl Default for BaseCorrelationConfig {
@@ -30,6 +32,7 @@ impl Default for BaseCorrelationConfig {
             seed: 42,
             max_iter: 50,
             tol: 1e-4,
+            running_spread: 0.05,
         }
     }
 }
@@ -71,13 +74,38 @@ pub fn calibrate_base_correlations(
 ) -> Vec<BaseCorrelationPoint> {
     let mut results: Vec<BaseCorrelationPoint> = Vec::new();
 
-    for quote in quotes {
+    let mut sorted_quotes: Vec<&TrancheQuote> = quotes.iter().collect();
+    sorted_quotes.sort_by(|a, b| a.detachment.total_cmp(&b.detachment));
+
+    for quote in sorted_quotes {
+        // For mezzanine [A, B] (A > 0), subtract the already-calibrated equity tranche [0, A]
+        let (prot_a, prem_a) = if quote.attachment > 1e-12 && !results.is_empty() {
+            let rho_a = interpolate_bc(&results, quote.attachment);
+            cdo_tranche_pv(
+                names,
+                notionals,
+                rho_a,
+                0.0,
+                quote.attachment,
+                maturity,
+                discount,
+                recovery,
+                premium_frequency,
+                config.n_paths,
+                config.seed,
+            )
+        } else {
+            (0.0, 0.0)
+        };
+        let tranche_size = (quote.detachment - quote.attachment).max(1e-12);
         let rho = solve_equity_correlation(
             names,
             notionals,
-            0.0,
             quote.detachment,
             quote.market_upfront_frac,
+            tranche_size,
+            prot_a,
+            prem_a,
             maturity,
             discount,
             recovery,
@@ -94,14 +122,17 @@ pub fn calibrate_base_correlations(
     results
 }
 
-/// Solve for the correlation that reprices equity tranche [0, detachment]
-/// to match the target upfront fraction.
+/// Solve for the base correlation at `detachment` that reprices tranche `[A, detachment]`
+/// (using pre-computed `[0, A]` legs `prot_a, prem_a`) to match `target_upfront`.
+#[allow(clippy::too_many_arguments)]
 fn solve_equity_correlation(
     names: &[HazardCurve],
     notionals: &[f64],
-    attachment: f64,
     detachment: f64,
     target_upfront: f64,
+    tranche_size: f64,
+    prot_a: f64,
+    prem_a: f64,
     maturity: f64,
     discount: impl Fn(f64) -> f64 + Copy,
     recovery: f64,
@@ -113,11 +144,11 @@ fn solve_equity_correlation(
 
     for _ in 0..config.max_iter {
         let mid = 0.5 * (lo + hi);
-        let (prot, prem) = cdo_tranche_pv(
+        let (prot_b, prem_b) = cdo_tranche_pv(
             names,
             notionals,
             mid,
-            attachment,
+            0.0,
             detachment,
             maturity,
             discount,
@@ -126,11 +157,9 @@ fn solve_equity_correlation(
             config.n_paths,
             config.seed,
         );
-        let tranche_size = detachment - attachment;
-        if tranche_size <= 0.0 {
-            return mid;
-        }
-        let model_upfront = (prot - prem) / tranche_size;
+        let prot = prot_b - prot_a;
+        let prem = prem_b - prem_a;
+        let model_upfront = (prot - config.running_spread * prem) / tranche_size;
 
         if (model_upfront - target_upfront).abs() < config.tol {
             return mid;

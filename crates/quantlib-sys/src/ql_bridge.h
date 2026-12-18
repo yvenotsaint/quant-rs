@@ -17,15 +17,15 @@ struct QlDateHandle {
 };
 
 struct QlYtsHandle {
-    std::shared_ptr<QuantLib::YieldTermStructure> yts;
+    QuantLib::ext::shared_ptr<QuantLib::YieldTermStructure> yts;
 };
 
 struct QlVtsHandle {
-    std::shared_ptr<QuantLib::BlackVolTermStructure> vts;
+    QuantLib::ext::shared_ptr<QuantLib::BlackVolTermStructure> vts;
 };
 
 struct QlQuoteHandle {
-    std::shared_ptr<QuantLib::SimpleQuote> quote;
+    QuantLib::ext::shared_ptr<QuantLib::SimpleQuote> quote;
 };
 
 struct QlContextHandle {
@@ -45,6 +45,16 @@ struct QlEuropeanResult final {
     using IsRelocatable = ::std::true_type;
 };
 #endif // CXXBRIDGE1_STRUCT_ql_sys$QlEuropeanResult
+
+#ifndef CXXBRIDGE1_STRUCT_ql_sys$QlSwapResult
+#define CXXBRIDGE1_STRUCT_ql_sys$QlSwapResult
+struct QlSwapResult final {
+    double npv;
+    double fair_rate;
+
+    using IsRelocatable = ::std::true_type;
+};
+#endif // CXXBRIDGE1_STRUCT_ql_sys$QlSwapResult
 
 // Date
 std::unique_ptr<QlDateHandle> ql_date_new(int year, int month, int day);
@@ -123,5 +133,45 @@ double ql_price_fixed_rate_bond(
 double ql_price_cds_midpoint(
     double running_spread, double recovery, double hazard_rate,
     double flat_rate, int tenor_years);
+
+double ql_price_american_bs2002(
+    int option_type, double spot, double strike, double r, double q,
+    double sigma, int t_days);
+
+QlSwapResult ql_price_vanilla_swap(
+    int val_y, int val_m, int val_d,
+    int tenor_years, double notional, double fixed_rate,
+    int fixed_freq, int float_freq, double flat_rate);
+
+double ql_price_swaption_black(
+    bool is_payer, int expiry_years, int tenor_years,
+    double strike, double flat_rate, double vol);
+
+double ql_price_swaption_bachelier(
+    bool is_payer, int expiry_years, int tenor_years,
+    double strike, double flat_rate, double vol_n);
+
+double ql_price_asian_geometric(
+    int option_type, double spot, double strike, double r, double q,
+    double sigma, int t_days);
+
+double ql_price_lookback_floating(
+    int option_type, double spot, double minmax, double r, double q,
+    double sigma, int t_days);
+
+double ql_price_lookback_fixed(
+    int option_type, double spot, double strike, double r, double q,
+    double sigma, int t_days);
+
+double ql_price_heston_analytic(
+    int option_type, double spot, double strike, double r, double q,
+    double v0, double kappa, double theta, double sigma_v, double rho, int t_days);
+
+double ql_price_cap_black(
+    bool is_cap, int tenor_years, double strike, double flat_rate, double vol);
+
+double ql_implied_vol_bs(
+    int option_type, double target_price, double spot, double strike,
+    double r, double q, int t_days);
 
 }  // namespace ql_sys

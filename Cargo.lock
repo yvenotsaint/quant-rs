@@ -810,6 +810,7 @@ version = "0.1.0"
 dependencies = [
  "chrono",
  "criterion",
+ "quant-calib",
  "quant-curves",
  "quant-models",
  "quant-surfaces",
@@ -908,6 +909,7 @@ name = "quant-surfaces"
 version = "0.1.0"
 dependencies = [
  "chrono",
+ "quant-calib",
  "rand",
  "rust_decimal",
  "serde",

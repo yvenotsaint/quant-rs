@@ -156,7 +156,16 @@ impl Payoff {
     /// `path`: observed prices at each time step (including t=0).
     /// `observation_indices`: which path indices are observation dates.
     /// `r`: risk-free rate for discounting.
-    pub fn evaluate_path(&self, path: &[f64], observation_indices: &[usize], _r: f64) -> f64 {
+    pub fn evaluate_path(&self, path: &[f64], observation_indices: &[usize], r: f64) -> f64 {
+        let n_steps = path.len().saturating_sub(1).max(1) as f64;
+        let df_at = |idx: usize| -> f64 {
+            if r == 0.0 {
+                1.0
+            } else {
+                (-r * (idx as f64 / n_steps)).exp()
+            }
+        };
+        let df_end = df_at(path.len().saturating_sub(1));
         match self {
             Payoff::Vanilla { kind, strike } => {
                 let s = *path.last().unwrap_or(&0.0);
@@ -164,23 +173,24 @@ impl Payoff {
                     CallPut::Call => (s - strike).max(0.0),
                     CallPut::Put => (strike - s).max(0.0),
                 };
-                payoff
+                payoff * df_end
             }
             Payoff::AsianArithmetic {
                 kind,
                 strike,
                 averaging_start,
             } => {
-                let start = *averaging_start;
+                let start = (*averaging_start).min(path.len());
                 let avg_slice = &path[start..];
                 if avg_slice.is_empty() {
                     return 0.0;
                 }
                 let avg: f64 = avg_slice.iter().sum::<f64>() / avg_slice.len() as f64;
-                match kind {
+                let payoff = match kind {
                     CallPut::Call => (avg - strike).max(0.0),
                     CallPut::Put => (strike - avg).max(0.0),
-                }
+                };
+                payoff * df_end
             }
             Payoff::Barrier {
                 kind,
@@ -188,6 +198,7 @@ impl Payoff {
                 barrier,
                 is_knockout,
             } => {
+                let s0 = *path.first().unwrap_or(&0.0);
                 let intrinsic = {
                     let s = *path.last().unwrap_or(&0.0);
                     match kind {
@@ -195,18 +206,21 @@ impl Payoff {
                         CallPut::Put => (strike - s).max(0.0),
                     }
                 };
-                let breached = path.iter().any(|&s| s >= *barrier);
-                if *is_knockout {
-                    if breached {
-                        0.0
-                    } else {
-                        intrinsic
-                    }
+                // Infer up-barrier vs down-barrier from barrier relative to initial spot s0
+                let is_up = *barrier >= s0;
+                let breached = if is_up {
+                    path.iter().any(|&s| s >= *barrier)
+                } else {
+                    path.iter().any(|&s| s <= *barrier)
+                };
+                let payoff = if *is_knockout {
+                    if breached { 0.0 } else { intrinsic }
                 } else if breached {
                     intrinsic
                 } else {
                     0.0
-                }
+                };
+                payoff * df_end
             }
             Payoff::PhoenixAutocall {
                 barriers,
@@ -215,9 +229,10 @@ impl Payoff {
                 knock_in_level,
                 redemption,
             } => {
-                let mut total_coupon = 0.0;
+                let mut pv_coupons = 0.0;
                 let mut cumulative_unpaid = 0.0;
                 let mut knocked_out = false;
+                let mut autocall_df = df_end;
                 let mut knocked_in = false;
 
                 for (i, &idx) in observation_indices.iter().enumerate() {
@@ -229,38 +244,33 @@ impl Payoff {
                         knocked_in = true;
                     }
                     if i < barriers.len() && s >= barriers[i] {
-                        let coupon = if i < coupon_rates.len() {
-                            coupon_rates[i]
+                        let coupon = coupon_rates.get(i).copied().unwrap_or(0.0);
+                        let payable = if *memory {
+                            coupon + cumulative_unpaid
                         } else {
-                            0.0
+                            coupon
                         };
-                        if *memory {
-                            let payable = coupon + cumulative_unpaid;
-                            total_coupon += payable;
-                        } else {
-                            total_coupon += coupon;
-                        }
+                        autocall_df = df_at(idx);
+                        pv_coupons += payable * autocall_df;
                         knocked_out = true;
                         break;
                     } else if *memory {
-                        let missed = if i < coupon_rates.len() {
-                            coupon_rates[i]
-                        } else {
-                            0.0
-                        };
+                        let missed = coupon_rates.get(i).copied().unwrap_or(0.0);
                         cumulative_unpaid += missed;
                     }
                 }
 
-                if !knocked_out {
-                    let terminal = *path.last().unwrap_or(&0.0);
-                    if knocked_in {
-                        (terminal / path[0] - 1.0).min(0.0) + total_coupon
-                    } else {
-                        *redemption + total_coupon
-                    }
+                if knocked_out {
+                    *redemption * autocall_df + pv_coupons
                 } else {
-                    total_coupon
+                    let terminal = *path.last().unwrap_or(&0.0);
+                    let s0 = path.first().copied().unwrap_or(1.0).max(1e-12);
+                    let principal = if knocked_in {
+                        *redemption * (terminal / s0).min(1.0)
+                    } else {
+                        *redemption
+                    };
+                    principal * df_end + pv_coupons
                 }
             }
             Payoff::Basket {
@@ -323,30 +333,27 @@ impl Payoff {
             }
             Payoff::WorstOf {
                 kind,
-                weights: _,
-                strike: _,
+                weights,
+                strike,
             } => {
                 if multi_paths.is_empty() {
                     return 0.0;
                 }
-                let terminals: Vec<f64> = multi_paths
+                let returns: Vec<f64> = multi_paths
                     .iter()
-                    .map(|p| *p.last().unwrap_or(&0.0))
-                    .collect();
-                let initial: Vec<f64> = multi_paths
-                    .iter()
-                    .map(|p| *p.first().unwrap_or(&1.0))
-                    .collect();
-                let returns: Vec<f64> = terminals
-                    .iter()
-                    .zip(initial.iter())
-                    .map(|(t, s0)| t / s0)
+                    .enumerate()
+                    .map(|(i, p)| {
+                        let t = *p.last().unwrap_or(&0.0);
+                        let s0 = p.first().copied().unwrap_or(1.0).max(1e-12);
+                        let w = weights.get(i).copied().unwrap_or(1.0);
+                        w * (t / s0)
+                    })
                     .collect();
                 let worst = returns.iter().cloned().fold(f64::INFINITY, f64::min);
-                let worst_perf = worst - 1.0;
+                let eff_strike = if *strike > 0.0 { *strike } else { 1.0 };
                 match kind {
-                    CallPut::Call => worst_perf.max(0.0),
-                    CallPut::Put => (-worst_perf).max(0.0),
+                    CallPut::Call => (worst - eff_strike).max(0.0),
+                    CallPut::Put => (eff_strike - worst).max(0.0),
                 }
             }
             _ => {
@@ -455,7 +462,7 @@ mod tests {
         // obs[0]: s=95 < 100, no trigger, missed coupon 0.02 → cumulative_unpaid = 0.02
         // obs[1]: s=98 < 105, no trigger, missed coupon 0.03 → cumulative_unpaid = 0.05
         // obs[2]: s=115 >= 110, trigger! payable = 0.04 + 0.05 = 0.09
-        assert!((result - 0.09).abs() < 1e-10, "memory result: {result}");
+        assert!((result - 1.09).abs() < 1e-10, "memory result: {result}");
     }
 
     #[test]
@@ -473,7 +480,7 @@ mod tests {
         // obs[0]: s=95 < 100, no trigger
         // obs[1]: s=98 < 105, no trigger
         // obs[2]: s=115 >= 110, trigger! payable = 0.04 (no accumulation)
-        assert!((result - 0.04).abs() < 1e-10, "no-memory result: {result}");
+        assert!((result - 1.04).abs() < 1e-10, "no-memory result: {result}");
     }
 
     #[test]

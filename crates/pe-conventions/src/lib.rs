@@ -40,6 +40,7 @@ pub use day_count::{
 };
 pub use schedule::{
     equal_payment_schedules, flat_float_fixings, fra_schedule, generate_dated_schedule,
-    generate_exercise_schedule, generate_floating_schedule, ExerciseScheduleDate,
-    FloatingSchedulePeriod, Frequency, SchedulePeriod, StubRule,
+    generate_exercise_schedule, generate_floating_schedule, generate_imm_schedule,
+    next_twentieth_imm, ExerciseScheduleDate, FloatingSchedulePeriod, Frequency, SchedulePeriod,
+    StubRule,
 };

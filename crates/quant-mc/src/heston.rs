@@ -19,13 +19,22 @@ pub struct HestonParams {
     pub mu: f64,
 }
 
-/// Generate Heston paths using Euler-Maruyama with full truncation.
-///
-/// Returns `n_paths` spot-price paths, each of length `steps + 1`.
-/// The variance process uses full truncation: v_plus = max(v, 0) in
-/// both drift and diffusion, with the raw v clamped at each step.
+/// Generate Heston paths over maturity `1.0` year using Euler-Maruyama with full truncation
+/// and true antithetic variates.
 pub fn heston_paths(
     params: HestonParams,
+    steps: usize,
+    n_paths: usize,
+    seed: u64,
+) -> Result<Vec<Vec<f64>>, McError> {
+    heston_paths_with_maturity(params, 1.0, steps, n_paths, seed)
+}
+
+/// Generate Heston paths over an explicit `maturity` (in years) using Euler-Maruyama
+/// with full truncation and true antithetic variates (reusing and negating primary Z draws).
+pub fn heston_paths_with_maturity(
+    params: HestonParams,
+    maturity: f64,
     steps: usize,
     n_paths: usize,
     seed: u64,
@@ -33,19 +42,20 @@ pub fn heston_paths(
     if n_paths == 0 {
         return Err(McError::ZeroPaths);
     }
-    if steps == 0 {
+    if steps == 0 || maturity <= 0.0 {
         return Err(McError::ZeroSteps);
     }
     let rho = params.rho.clamp(-0.9999, 0.9999);
     let sqrt_1mr2 = (1.0 - rho * rho).sqrt();
-    let dt = 1.0 / steps as f64;
+    let dt = maturity / steps as f64;
     let sqrt_dt = dt.sqrt();
-    let n_full = (n_paths + 1) / 2;
+    let n_full = n_paths.div_ceil(2);
 
     let mut rng_state = seed | 1;
     let mut paths = Vec::with_capacity(n_paths);
 
     for _ in 0..n_full {
+        let mut anti_rng_state = rng_state;
         let (path, _v_path) = simulate_one_path(
             &params,
             steps,
@@ -65,7 +75,7 @@ pub fn heston_paths(
                 sqrt_dt,
                 rho,
                 sqrt_1mr2,
-                &mut rng_state,
+                &mut anti_rng_state,
                 true,
             );
             paths.push(anti_path);

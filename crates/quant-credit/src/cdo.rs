@@ -29,7 +29,7 @@ pub fn cdo_tranche_pv(
     detachment: f64,
     maturity: f64,
     discount: impl Fn(f64) -> f64 + Copy,
-    _recovery: f64,
+    recovery: f64,
     premium_frequency: usize,
     n_paths: usize,
     seed: u64,
@@ -49,21 +49,27 @@ pub fn cdo_tranche_pv(
         let idio: Vec<f64> = names.iter().map(|_| normal.sample(&mut rng)).collect();
         let default_times = gaussian_copula_default_times(names, rho, m, &idio, maturity * 5.0);
 
-        let (tranche_loss_schedule, _) = compute_tranche_loss_schedule(
+        let tranche_loss_schedule = compute_tranche_loss_schedule(
             &default_times,
             notionals,
             total_notional,
             attachment,
             detachment,
+            recovery,
             maturity,
         );
 
-        // Protection leg: expected tranche loss discounted
-        let max_loss = tranche_loss_schedule
-            .iter()
-            .map(|(_, l)| *l)
-            .fold(0.0_f64, f64::max);
-        prot_sum += max_loss;
+        // Protection leg: discounted incremental tranche losses
+        let mut prot_path = 0.0;
+        let mut prev_loss = 0.0;
+        for &(t_ev, cum_tranche_loss) in &tranche_loss_schedule {
+            let delta_loss = cum_tranche_loss - prev_loss;
+            if delta_loss > 0.0 {
+                prot_path += delta_loss * discount(t_ev);
+                prev_loss = cum_tranche_loss;
+            }
+        }
+        prot_sum += prot_path;
 
         // Premium leg: annuity times remaining tranche notional
         let mut prem_path = 0.0;
@@ -105,8 +111,9 @@ fn compute_tranche_loss_schedule(
     total_notional: f64,
     attachment: f64,
     detachment: f64,
+    recovery: f64,
     max_t: f64,
-) -> (Vec<(f64, f64)>, Vec<f64>) {
+) -> Vec<(f64, f64)> {
     let mut events: Vec<(f64, usize)> = default_times
         .iter()
         .enumerate()
@@ -119,7 +126,7 @@ fn compute_tranche_loss_schedule(
     let mut schedule = vec![(0.0, 0.0)];
 
     for (t, name_idx) in events {
-        let lgd = (1.0 - 0.4) * notionals[name_idx]; // 1-R
+        let lgd = (1.0 - recovery) * notionals[name_idx];
         cum_loss += lgd;
         let loss_frac = cum_loss / total_notional;
         let tranche_loss = (loss_frac - attachment)
@@ -127,7 +134,7 @@ fn compute_tranche_loss_schedule(
             .min(detachment - attachment);
         schedule.push((t, tranche_loss));
     }
-    (schedule, vec![])
+    schedule
 }
 
 fn tranche_loss_at_time(schedule: &[(f64, f64)], t: f64) -> f64 {

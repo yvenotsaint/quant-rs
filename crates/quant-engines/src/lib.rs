@@ -9,13 +9,15 @@ pub mod options;
 pub mod rates;
 pub mod tree;
 
-pub use credit::{MidpointCdsEngine, PayoffDslMcEngine};
+pub use credit::{IsdaCdsEngine, MidpointCdsEngine, PayoffDslMcEngine};
 pub use options::{
     AnalyticBachelierEngine, AnalyticBlack76Engine, AnalyticBlackScholesEngine,
-    BjerksundStenslandEngine, Fd1dCrankNicolsonEngine, McGbmEngine,
+    AnalyticHestonEngine, BjerksundStenslandEngine, Fd1dCrankNicolsonEngine, McGbmEngine,
+    McLocalVolEngine,
 };
 pub use rates::{
-    BachelierSwaptionEngine, BlackSwaptionEngine, DiscountingBondEngine, DiscountingSwapEngine,
+    BachelierCapFloorEngine, BachelierSwaptionEngine, BlackCapFloorEngine, BlackSwaptionEngine,
+    DiscountingBondEngine, DiscountingSwapEngine,
 };
 pub use tree::{BinomialTreeEngine, BinomialTreeKind};
 

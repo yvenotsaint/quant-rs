@@ -15,5 +15,8 @@ pub mod traits;
 pub use cashflows::{generate_fixed_leg, generate_floating_leg, CashFlow, IndexSpec, Leg};
 pub use credit::{CreditDefaultSwap, ProtectionSide, StructuredNote};
 pub use options::{AmericanOption, BarrierKind, BarrierOption, DigitalOption, EuropeanOption};
-pub use rates::{FixedRateBond, FloatingRateBond, OisSwap, SwapSide, Swaption, VanillaSwap, ZeroCouponBond};
+pub use rates::{
+    CapFloor, CapFloorKind, FixedRateBond, FloatingRateBond, OisSwap, SwapSide, Swaption,
+    VanillaSwap, ZeroCouponBond,
+};
 pub use traits::{EngineError, Instrument, MarketDep, PricingEngine, PricingResult};

@@ -147,8 +147,9 @@ impl CnScheme {
 
     /// Run the full backward solve with discrete barrier monitoring.
     ///
-    /// At each time step whose time falls on an `observation_dates` entry,
-    /// `apply_barrier()` is called on the value grid.
+    /// Steps backward from `T` to `0`, applying the barrier at each matching `observation_dates`
+    /// entry. For knock-in options (`!is_knockout`), uses the exact in-out parity decomposition
+    /// `KnockIn = Vanilla - KnockOut` (instead of setting breached nodes to intrinsic).
     pub fn solve_with_barrier(
         &mut self,
         bc_lower: f64,
@@ -157,25 +158,46 @@ impl CnScheme {
         observation_dates: &[f64],
         is_knockout: bool,
     ) -> Result<(), PdeError> {
+        if !is_knockout {
+            // Exact parity: KnockIn = Vanilla - KnockOut
+            let mut vanilla = Self {
+                rate: self.rate,
+                dividend_yield: self.dividend_yield,
+                vol: self.vol,
+                s_max: self.s_max,
+                n_price: self.n_price,
+                n_time: self.n_time,
+                dx: self.dx,
+                dt: self.dt,
+                v: self.v.clone(),
+            };
+            vanilla.solve(bc_lower, bc_upper)?;
+            self.solve_with_barrier(bc_lower, bc_upper, barrier, observation_dates, true)?;
+            for (v_ki, v_van) in self.v.iter_mut().zip(vanilla.v.iter()) {
+                *v_ki = (*v_van - *v_ki).max(0.0);
+            }
+            return Ok(());
+        }
+
         let dx = self.dx;
         let n_price = self.n_price;
         let grid: Vec<f64> = (0..=n_price).map(|i| i as f64 * dx).collect();
-        let strike_approx = dx * n_price as f64 * 0.5;
-        let payoff_fn = move |s: f64| -> f64 { (s - strike_approx).max(0.0) };
         let dt = self.dt;
+        let total_t = self.n_time as f64 * dt;
 
         for step_idx in 0..self.n_time {
-            let t = (step_idx as f64) * dt;
             self.step(bc_lower, bc_upper)?;
+            // Backward time after taking step_idx + 1 steps from T
+            let t = total_t - ((step_idx + 1) as f64) * dt;
 
             for &obs_t in observation_dates {
-                if (t - obs_t).abs() < dt * 0.5 {
+                if (t - obs_t).abs() < dt * 0.5 + 1e-12 {
                     crate::discrete_barrier::apply_barrier(
                         &mut self.v,
                         &grid,
                         barrier,
-                        is_knockout,
-                        payoff_fn,
+                        true,
+                        |_| 0.0,
                     );
                     break;
                 }

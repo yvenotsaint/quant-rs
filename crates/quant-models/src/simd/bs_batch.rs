@@ -76,7 +76,7 @@ unsafe fn bs_batch_avx2_impl(
     let n = kinds.len();
     let mut i = 0;
 
-    while i + 8 <= n {
+    while i + 4 <= n {
         let v_kind = _mm256_loadu_pd(kinds.as_ptr().add(i));
         let v_spot = _mm256_loadu_pd(spots.as_ptr().add(i));
         let v_strike = _mm256_loadu_pd(strikes.as_ptr().add(i));
@@ -147,7 +147,7 @@ unsafe fn bs_batch_avx2_impl(
         _mm256_storeu_pd(prices_out.as_mut_ptr().add(i), final_price);
         _mm256_storeu_pd(deltas_out.as_mut_ptr().add(i), final_delta);
 
-        i += 8;
+        i += 4;
     }
 
     for idx in i..n {

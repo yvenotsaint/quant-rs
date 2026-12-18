@@ -4,8 +4,9 @@
 use chrono::NaiveDate;
 use pe_conventions::DayCountConvention;
 use quant_instruments::{
-    CashFlow, EngineError, FixedRateBond, FloatingRateBond, IndexSpec, Instrument, Leg, OisSwap,
-    PricingEngine, PricingResult, SwapSide, Swaption, VanillaSwap, ZeroCouponBond,
+    CapFloor, CapFloorKind, CashFlow, EngineError, FixedRateBond, FloatingRateBond, IndexSpec,
+    Instrument, Leg, OisSwap, PricingEngine, PricingResult, SwapSide, Swaption, VanillaSwap,
+    ZeroCouponBond,
 };
 use quant_market::MarketContext;
 use quant_models::{swaption_bachelier, swaption_black, SwaptionKind};
@@ -243,7 +244,107 @@ impl PricingEngine<VanillaSwap> for DiscountingSwapEngine {
 
 impl PricingEngine<OisSwap> for DiscountingSwapEngine {
     fn price(&self, ois: &OisSwap, ctx: &MarketContext) -> Result<PricingResult, EngineError> {
-        self.price(&ois.inner, ctx)
+        let swap = &ois.inner;
+        let val = ctx.valuation_date();
+        let disc = ctx.curve(&swap.discount_curve_id)?;
+
+        let mut fixed_npv = 0.0;
+        let mut annuity = 0.0;
+        for cf in &swap.fixed_leg {
+            if let CashFlow::FixedCoupon {
+                payment_date,
+                notional,
+                rate,
+                accrual_fraction,
+                ..
+            } = cf
+            {
+                if *payment_date <= val {
+                    continue;
+                }
+                let t_pay = swap.day_count.year_fraction(val, *payment_date);
+                let df = disc.discount_factor(t_pay);
+                annuity += notional * accrual_fraction * df;
+                fixed_npv += notional * rate * accrual_fraction * df;
+            }
+        }
+
+        // OIS floating leg: compound historical daily overnight fixings up to `val`
+        // and project remaining period via forward curve `(DF(t_s)/DF(t_e) - 1) / tau`.
+        let mut float_npv = 0.0;
+        for cf in &swap.float_leg {
+            if let CashFlow::FloatingCoupon {
+                accrual_start,
+                accrual_end,
+                payment_date,
+                notional,
+                spread,
+                accrual_fraction,
+                index,
+                ..
+            } = cf
+            {
+                if *payment_date <= val {
+                    continue;
+                }
+                let dc = index.day_count;
+                let fwd_curve = ctx.curve(&index.forward_curve_id)?;
+                let mut compound_factor = 1.0_f64;
+
+                let hist_end = (*accrual_end).min(val);
+                if *accrual_start < hist_end {
+                    let mut d = *accrual_start;
+                    while d < hist_end {
+                        let next_d = d + chrono::Duration::days(1);
+                        let dt_day = dc.year_fraction(d, next_d);
+                        let r_on = ctx
+                            .fixing(&index.id, d)
+                            .ok()
+                            .or_else(|| {
+                                ctx.fixing_store(&index.id)
+                                    .ok()
+                                    .and_then(|s| s.latest_on_or_before(d).map(|(_, v)| v))
+                            })
+                            .unwrap_or_else(|| {
+                                fwd_curve.zero_rate(dc.year_fraction(val, next_d).max(1e-6))
+                            });
+                        compound_factor *= 1.0 + r_on * dt_day;
+                        d = next_d;
+                    }
+                }
+                let proj_start = (*accrual_start).max(val);
+                if proj_start < *accrual_end {
+                    let t_s = dc.year_fraction(val, proj_start);
+                    let t_e = dc.year_fraction(val, *accrual_end);
+                    let df_s = fwd_curve.discount_factor(t_s);
+                    let df_e = fwd_curve.discount_factor(t_e).max(1e-30);
+                    compound_factor *= df_s / df_e;
+                }
+
+                let comp_rate = if *accrual_fraction > 1e-12 {
+                    (compound_factor - 1.0) / *accrual_fraction
+                } else {
+                    0.0
+                };
+                let t_pay = dc.year_fraction(val, *payment_date);
+                float_npv += notional * (comp_rate + spread) * accrual_fraction * disc.discount_factor(t_pay);
+            }
+        }
+
+        let fair_rate = if annuity.abs() > 1e-12 {
+            float_npv / annuity
+        } else {
+            0.0
+        };
+        let npv = match swap.side {
+            SwapSide::Payer => float_npv - fixed_npv,
+            SwapSide::Receiver => fixed_npv - float_npv,
+        };
+        Ok(PricingResult::from_npv(npv)
+            .with_result("fixed_leg_npv", fixed_npv)
+            .with_result("float_leg_npv", float_npv)
+            .with_result("annuity", annuity)
+            .with_result("fair_rate", fair_rate))
     }
 }
 
@@ -308,5 +409,141 @@ impl PricingEngine<Swaption> for BachelierSwaptionEngine {
         Ok(PricingResult::from_npv(npv)
             .with_result("forward_swap_rate", fwd_rate)
             .with_result("annuity", annuity))
+    }
+}
+
+/// Black-76 lognormal Cap/Floor pricing engine (matching QuantLib `BlackCapFloorEngine`).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct BlackCapFloorEngine;
+
+impl PricingEngine<CapFloor> for BlackCapFloorEngine {
+    fn price(&self, cf_inst: &CapFloor, ctx: &MarketContext) -> Result<PricingResult, EngineError> {
+        if cf_inst.is_expired(ctx.valuation_date()) {
+            return Ok(PricingResult::from_npv(0.0));
+        }
+        let val = ctx.valuation_date();
+        let disc = ctx.curve(&cf_inst.discount_curve_id)?;
+        let fwd_curve = ctx.curve(&cf_inst.index.forward_curve_id)?;
+        let vol_surf = ctx.vol_surface(&cf_inst.vol_surface_id)?;
+        let opt_kind = match cf_inst.kind {
+            CapFloorKind::Cap => quant_models::OptionKind::Call,
+            CapFloorKind::Floor => quant_models::OptionKind::Put,
+        };
+
+        let mut npv = 0.0;
+        for cf in &cf_inst.leg {
+            if let CashFlow::FloatingCoupon {
+                fixing_date,
+                accrual_start,
+                accrual_end,
+                payment_date,
+                notional,
+                accrual_fraction,
+                ..
+            } = cf
+            {
+                if *payment_date <= val {
+                    continue;
+                }
+                let t_fix = cf_inst.day_count.year_fraction(val, *fixing_date);
+                let t_s = cf_inst.day_count.year_fraction(val, *accrual_start);
+                let t_e = cf_inst.day_count.year_fraction(val, *accrual_end);
+                let t_pay = cf_inst.day_count.year_fraction(val, *payment_date);
+                let df_pay = disc.discount_factor(t_pay);
+
+                let fwd = if t_fix <= 0.0 {
+                    ctx.fixing(&cf_inst.index.id, *fixing_date)
+                        .ok()
+                        .unwrap_or_else(|| {
+                            let df_s = fwd_curve.discount_factor(t_s);
+                            let df_e = fwd_curve.discount_factor(t_e).max(1e-30);
+                            ((df_s / df_e) - 1.0) / (*accrual_fraction).max(1e-12)
+                        })
+                } else {
+                    let df_s = fwd_curve.discount_factor(t_s);
+                    let df_e = fwd_curve.discount_factor(t_e).max(1e-30);
+                    ((df_s / df_e) - 1.0) / (*accrual_fraction).max(1e-12)
+                };
+
+                let let_val = if t_fix <= 0.0 {
+                    let intr = match cf_inst.kind {
+                        CapFloorKind::Cap => (fwd - cf_inst.strike).max(0.0),
+                        CapFloorKind::Floor => (cf_inst.strike - fwd).max(0.0),
+                    };
+                    intr * df_pay
+                } else {
+                    let sigma = vol_surf.implied_vol(cf_inst.strike, t_fix);
+                    let undiscounted =
+                        quant_models::black_76(opt_kind, fwd, cf_inst.strike, 0.0, sigma, t_fix)?
+                            .price;
+                    undiscounted * df_pay
+                };
+                npv += notional * accrual_fraction * let_val;
+            }
+        }
+        Ok(PricingResult::from_npv(npv))
+    }
+}
+
+/// Bachelier (normal) Cap/Floor pricing engine (matching QuantLib `BachelierCapFloorEngine`).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct BachelierCapFloorEngine;
+
+impl PricingEngine<CapFloor> for BachelierCapFloorEngine {
+    fn price(&self, cf_inst: &CapFloor, ctx: &MarketContext) -> Result<PricingResult, EngineError> {
+        if cf_inst.is_expired(ctx.valuation_date()) {
+            return Ok(PricingResult::from_npv(0.0));
+        }
+        let val = ctx.valuation_date();
+        let disc = ctx.curve(&cf_inst.discount_curve_id)?;
+        let fwd_curve = ctx.curve(&cf_inst.index.forward_curve_id)?;
+        let vol_surf = ctx.vol_surface(&cf_inst.vol_surface_id)?;
+        let opt_kind = match cf_inst.kind {
+            CapFloorKind::Cap => quant_models::OptionKind::Call,
+            CapFloorKind::Floor => quant_models::OptionKind::Put,
+        };
+
+        let mut npv = 0.0;
+        for cf in &cf_inst.leg {
+            if let CashFlow::FloatingCoupon {
+                fixing_date,
+                accrual_start,
+                accrual_end,
+                payment_date,
+                notional,
+                accrual_fraction,
+                ..
+            } = cf
+            {
+                if *payment_date <= val {
+                    continue;
+                }
+                let t_fix = cf_inst.day_count.year_fraction(val, *fixing_date);
+                let t_s = cf_inst.day_count.year_fraction(val, *accrual_start);
+                let t_e = cf_inst.day_count.year_fraction(val, *accrual_end);
+                let t_pay = cf_inst.day_count.year_fraction(val, *payment_date);
+                let df_pay = disc.discount_factor(t_pay);
+
+                let df_s = fwd_curve.discount_factor(t_s);
+                let df_e = fwd_curve.discount_factor(t_e).max(1e-30);
+                let fwd = ((df_s / df_e) - 1.0) / (*accrual_fraction).max(1e-12);
+
+                let let_val = if t_fix <= 0.0 {
+                    let intr = match cf_inst.kind {
+                        CapFloorKind::Cap => (fwd - cf_inst.strike).max(0.0),
+                        CapFloorKind::Floor => (cf_inst.strike - fwd).max(0.0),
+                    };
+                    intr * df_pay
+                } else {
+                    let sigma_n = vol_surf.implied_vol(cf_inst.strike, t_fix);
+                    let undiscounted =
+                        quant_models::bachelier(opt_kind, fwd, cf_inst.strike, 0.0, sigma_n, t_fix)?
+                            .price;
+                    undiscounted * df_pay
+                };
+                npv += notional * accrual_fraction * let_val;
+            }
+        }
+        Ok(PricingResult::from_npv(npv))
     }
 }

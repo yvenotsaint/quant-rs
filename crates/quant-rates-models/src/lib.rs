@@ -16,8 +16,11 @@
 
 pub mod bermudan;
 pub mod cancellable_swap;
+pub mod g2pp;
 pub mod lgm;
 pub mod pde;
+
+pub use g2pp::G2pp;
 
 pub use cancellable_swap::{
     CancellableParRateResult, CancellableSmileParRateResult, CancellableSwap,
@@ -76,24 +79,10 @@ impl HullWhite1F {
         self.sigma * self.sigma * (1.0 - (-2.0 * self.a * dt).exp()) / (2.0 * self.a)
     }
 
-    /// Analytic zero-coupon bond price P(t, T) given a `today`
-    /// discount curve, under Hull-White drift fitting. Reference:
-    /// Brigo & Mercurio eq 3.39.
+    /// Analytic zero-coupon bond price `P(t, T)` at `x_t = 0` given a `today`
+    /// discount curve, under exact Hull-White drift fitting (Brigo & Mercurio eq. 3.39).
     pub fn zcb<C: Curve>(&self, curve: &C, t: f64, t_big: f64) -> f64 {
-        if t_big <= t {
-            return 1.0;
-        }
-        let pt = curve.discount_factor(t);
-        let pt_big = curve.discount_factor(t_big);
-        let b = self.b(t, t_big);
-        // Short-rate at time t ~ forward-consistent instant rate.
-        let r_t = curve.zero_rate(t);
-        let adjust = -0.5 * self.sigma.powi(2) / self.a.powi(2)
-            * (1.0 - (-self.a * t_big).exp()).powi(2)
-            * (1.0 - (-2.0 * self.a * t).exp())
-            / (2.0 * self.a);
-        let a_factor = pt_big / pt * (adjust).exp();
-        a_factor * (-b * r_t).exp()
+        self.zcb_given_x(curve, t, t_big, 0.0)
     }
 
     /// Convert to the exact curve-fitted `LgmModel` (G1++) parameterization.
@@ -113,11 +102,25 @@ impl HullWhite1F {
         self.to_lgm().zcb_given_x(curve, t, t_big, x_t)
     }
 
-    /// Simulate `n_paths` rate paths on the supplied time grid.
-    /// Returns a 2-D array of shape (n_paths, grid.len()).
-    pub fn simulate<C: Curve>(
+    /// Instantaneous forward rate `f(0, t)` via centered finite difference on `-ln P(0, t)`.
+    pub fn inst_forward<C: Curve>(&self, curve: &C, t: f64) -> f64 {
+        let eps = 1e-4;
+        let t1 = (t - eps).max(0.0);
+        let t2 = t + eps;
+        let p1 = curve.discount_factor(t1).max(1e-30);
+        let p2 = curve.discount_factor(t2).max(1e-30);
+        -(p2.ln() - p1.ln()) / (t2 - t1)
+    }
+
+    /// Deterministic Hull-White shift `phi(t) = (sigma^2 / (2 a^2)) * (1 - e^{-a t})^2`.
+    pub fn phi(&self, t: f64) -> f64 {
+        let e = 1.0 - (-self.a * t.max(0.0)).exp();
+        0.5 * (self.sigma / self.a).powi(2) * e * e
+    }
+
+    /// Simulate `n_paths` exact zero-mean OU state paths `x_t` on `grid`.
+    pub fn simulate_state(
         &self,
-        curve: &C,
         grid: &[f64],
         n_paths: usize,
         seed: u64,
@@ -128,18 +131,36 @@ impl HullWhite1F {
         let mut rng = rand::rngs::StdRng::seed_from_u64(seed);
         let normal = rand_distr::Normal::new(0.0, 1.0).unwrap();
         let mut paths = vec![vec![0.0; grid.len()]; n_paths];
-        let r0 = curve.zero_rate(0.0);
         for path in paths.iter_mut() {
-            path[0] = r0;
+            path[0] = 0.0;
             for i in 1..grid.len() {
-                let dt = grid[i] - grid[i - 1];
+                let dt = (grid[i] - grid[i - 1]).max(0.0);
+                let decay = (-self.a * dt).exp();
+                let std_dev = self.short_rate_variance(0.0, dt).sqrt();
                 let z: f64 = normal.sample(&mut rng);
-                // Euler: r_{i} = r_{i-1} + a·(theta - r_{i-1}) dt + sigma·sqrt(dt)·z.
-                // Drift term folded into the forward curve via theta(t) fit.
-                // For path-PV purposes the mean level is normalised out.
-                let drift = self.a * (r0 - path[i - 1]) * dt;
-                let diff = self.sigma * dt.sqrt() * z;
-                path[i] = path[i - 1] + drift + diff;
+                path[i] = path[i - 1] * decay + std_dev * z;
+            }
+        }
+        Ok(paths)
+    }
+
+    /// Simulate `n_paths` curve-fitted short-rate paths `r_t = f(0, t) + phi(t) + x_t`
+    /// on the supplied time grid using exact Gaussian OU transitions.
+    pub fn simulate<C: Curve>(
+        &self,
+        curve: &C,
+        grid: &[f64],
+        n_paths: usize,
+        seed: u64,
+    ) -> Result<Vec<Vec<f64>>, RatesError> {
+        let mut paths = self.simulate_state(grid, n_paths, seed)?;
+        let shifts: Vec<f64> = grid
+            .iter()
+            .map(|&t| self.inst_forward(curve, t) + self.phi(t))
+            .collect();
+        for path in paths.iter_mut() {
+            for (i, val) in path.iter_mut().enumerate() {
+                *val += shifts[i];
             }
         }
         Ok(paths)

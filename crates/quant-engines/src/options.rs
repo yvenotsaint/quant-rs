@@ -150,44 +150,20 @@ impl PricingEngine<BarrierOption> for AnalyticBlackScholesEngine {
             BarrierKind::UpIn => barrier_full::BarrierType::UpIn,
             BarrierKind::UpOut => barrier_full::BarrierType::UpOut,
         };
-        let mut npv = barrier_full::barrier_price(barrier_full::BarrierOption {
-            kind: opt.kind,
-            barrier_type: btype,
-            spot,
-            strike: opt.strike,
-            barrier: opt.barrier,
-            r,
-            q,
-            sigma,
-            t,
-        })?;
-        if opt.rebate.abs() > 0.0 && sigma > 0.0 && spot > 0.0 && opt.barrier > 0.0 {
-            // Reflection-principle barrier hit probability for cash rebate paid at expiry.
-            let is_down = matches!(opt.barrier_kind, BarrierKind::DownIn | BarrierKind::DownOut);
-            let already_hit = if is_down {
-                spot <= opt.barrier
-            } else {
-                spot >= opt.barrier
-            };
-            let hit_prob = if already_hit {
-                1.0
-            } else {
-                let eta = if is_down { 1.0 } else { -1.0 };
-                let vol_sqrt_t = sigma * t.sqrt();
-                let drift = r - q - 0.5 * sigma * sigma;
-                let mu = drift / (sigma * sigma);
-                let ln_sh = (spot / opt.barrier).ln();
-                let d_minus = (ln_sh + drift * t) / vol_sqrt_t;
-                let d_plus = (ln_sh - drift * t) / vol_sqrt_t;
-                let power = (2.0 * mu * (opt.barrier / spot).ln()).clamp(-700.0, 700.0).exp();
-                (norm_cdf(-eta * d_minus) + power * norm_cdf(-eta * d_plus)).clamp(0.0, 1.0)
-            };
-            let rebate_prob = match opt.barrier_kind {
-                BarrierKind::DownOut | BarrierKind::UpOut => hit_prob,
-                BarrierKind::DownIn | BarrierKind::UpIn => 1.0 - hit_prob,
-            };
-            npv += opt.rebate * (-r * t).exp() * rebate_prob;
-        }
+        let npv = barrier_full::barrier_price_with_rebate(
+            barrier_full::BarrierOption {
+                kind: opt.kind,
+                barrier_type: btype,
+                spot,
+                strike: opt.strike,
+                barrier: opt.barrier,
+                r,
+                q,
+                sigma,
+                t,
+            },
+            opt.rebate,
+        )?;
         Ok(PricingResult::from_npv(npv))
     }
 }
@@ -347,7 +323,22 @@ impl PricingEngine<EuropeanOption> for Fd1dCrankNicolsonEngine {
             let frac = (spot - idx as f64 * dx) / dx;
             scheme.v[idx] * (1.0 - frac) + scheme.v[idx + 1] * frac
         };
-        Ok(PricingResult::from_npv(npv))
+        let mut res = PricingResult::from_npv(npv);
+        if idx >= 1 && idx + 1 < scheme.v.len() && dx > 0.0 {
+            let delta = (scheme.v[idx + 1] - scheme.v[idx - 1]) / (2.0 * dx);
+            let gamma = (scheme.v[idx + 1] - 2.0 * scheme.v[idx] + scheme.v[idx - 1]) / (dx * dx);
+            res.greeks = Some(quant_models::Greeks {
+                price: npv,
+                delta,
+                gamma,
+                vega: 0.0,
+                theta: 0.0,
+                rho: 0.0,
+                epsilon_q: 0.0,
+                epsilon_discrete: 0.0,
+            });
+        }
+        Ok(res)
     }
 }
 
@@ -460,6 +451,150 @@ impl PricingEngine<EuropeanOption> for McGbmEngine {
         let mut sum_sq = 0.0;
         for st in terminal {
             let pv = df
+                * match opt.kind {
+                    OptionKind::Call => (st - opt.strike).max(0.0),
+                    OptionKind::Put => (opt.strike - st).max(0.0),
+                };
+            sum += pv;
+            sum_sq += pv * pv;
+        }
+        let mean = sum / n;
+        let var = ((sum_sq / n) - mean * mean).max(0.0);
+        let std_err = (var / n).sqrt();
+        Ok(PricingResult::from_npv(mean)
+            .with_result("std_error", std_err)
+            .with_result("paths", n))
+    }
+}
+
+/// Semi-analytic Heston (1993) European option pricing engine using the Albrecher et al. (2007)
+/// Little Heston Trap characteristic function (matching QuantLib `AnalyticHestonEngine`).
+#[derive(Debug, Clone, Copy)]
+pub struct AnalyticHestonEngine {
+    pub v0: f64,
+    pub kappa: f64,
+    pub theta: f64,
+    pub sigma_v: f64,
+    pub rho: f64,
+}
+
+impl PricingEngine<EuropeanOption> for AnalyticHestonEngine {
+    fn price(
+        &self,
+        opt: &EuropeanOption,
+        ctx: &MarketContext,
+    ) -> Result<PricingResult, EngineError> {
+        if opt.is_expired(ctx.valuation_date()) {
+            return Ok(PricingResult::from_npv(0.0));
+        }
+        let spot = ctx.spot(&opt.spot_id)?;
+        let t = opt.day_count.year_fraction(ctx.valuation_date(), opt.expiry);
+        let r = ctx.curve(&opt.discount_curve_id)?.zero_rate(t);
+        let q = match &opt.dividend_curve_id {
+            Some(id) => ctx.curve(id)?.zero_rate(t),
+            None => 0.0,
+        };
+        let npv = quant_models::heston_analytic::heston_analytic_price(
+            opt.kind,
+            spot,
+            opt.strike,
+            r,
+            q,
+            t,
+            quant_models::heston_analytic::HestonAnalyticParams {
+                v0: self.v0,
+                kappa: self.kappa,
+                theta: self.theta,
+                sigma_v: self.sigma_v,
+                rho: self.rho,
+            },
+        )?;
+        Ok(PricingResult::from_npv(npv))
+    }
+}
+
+
+/// Dupire Local-Volatility Monte Carlo engine for `EuropeanOption`.
+///
+/// Samples the full `VolSurface` in `MarketContext` across an expiry × strike grid,
+/// builds a Dupire [`quant_surfaces::local_vol::LocalVolSurface`], and simulates
+/// antithetic Euler-Maruyama local-vol paths discounted with the full yield curve.
+#[derive(Debug, Clone, Copy)]
+pub struct McLocalVolEngine {
+    pub paths: usize,
+    pub steps: usize,
+    pub seed: u64,
+}
+
+impl Default for McLocalVolEngine {
+    fn default() -> Self {
+        Self {
+            paths: 50_000,
+            steps: 52,
+            seed: 42,
+        }
+    }
+}
+
+impl PricingEngine<EuropeanOption> for McLocalVolEngine {
+    fn price(
+        &self,
+        opt: &EuropeanOption,
+        ctx: &MarketContext,
+    ) -> Result<PricingResult, EngineError> {
+        if opt.is_expired(ctx.valuation_date()) {
+            return Ok(PricingResult::from_npv(0.0));
+        }
+        let spot = ctx.spot(&opt.spot_id)?;
+        let t = opt.day_count.year_fraction(ctx.valuation_date(), opt.expiry);
+        if t <= 0.0 {
+            let intr = match opt.kind {
+                OptionKind::Call => (spot - opt.strike).max(0.0),
+                OptionKind::Put => (opt.strike - spot).max(0.0),
+            };
+            return Ok(PricingResult::from_npv(intr));
+        }
+        let disc = ctx.curve(&opt.discount_curve_id)?;
+        let df_t = disc.discount_factor(t);
+        let r = disc.zero_rate(t);
+        let q = match &opt.dividend_curve_id {
+            Some(id) => ctx.curve(id)?.zero_rate(t),
+            None => 0.0,
+        };
+        let vol_surf = ctx.vol_surface(&opt.vol_surface_id)?;
+
+        let expiries: Vec<f64> = [0.08, 0.25, 0.5, 0.75, 1.0, 1.25]
+            .iter()
+            .map(|&f| (f * t).max(1e-3))
+            .collect();
+        let strikes: Vec<f64> = [0.6, 0.75, 0.85, 0.925, 1.0, 1.075, 1.15, 1.25, 1.4]
+            .iter()
+            .map(|&m| spot * m)
+            .collect();
+        let vols: Vec<Vec<f64>> = expiries
+            .iter()
+            .map(|&ti| strikes.iter().map(|&ki| vol_surf.implied_vol(ki, ti)).collect())
+            .collect();
+        let fwd = spot * ((r - q) * t).exp();
+        let lvs = quant_surfaces::local_vol::LocalVolSurface::new(expiries, strikes, vols, fwd);
+
+        let paths = quant_mc::local_vol::local_vol_paths(
+            &lvs,
+            spot,
+            r - q,
+            self.steps.max(1),
+            t,
+            self.paths.max(2),
+            self.seed,
+        )
+        .map_err(|e| EngineError::Numerical(e.to_string()))?;
+
+        let n = paths.len() as f64;
+        let mut sum = 0.0;
+        let mut sum_sq = 0.0;
+        for path in &paths {
+            let st = *path.last().unwrap_or(&spot);
+            let pv = df_t
                 * match opt.kind {
                     OptionKind::Call => (st - opt.strike).max(0.0),
                     OptionKind::Put => (opt.strike - st).max(0.0),

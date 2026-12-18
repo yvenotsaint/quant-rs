@@ -8,18 +8,28 @@ use ql_parity_tests::{ParityScorecard, SuiteScore};
 use quant_credit::HazardCurve;
 use quant_curves::{Curve, FlatCurve, PiecewiseYieldCurve, RateHelper};
 use quant_engines::{
-    AnalyticBachelierEngine, AnalyticBlack76Engine, AnalyticBlackScholesEngine, BinomialTreeEngine,
-    DiscountingBondEngine, Fd1dCrankNicolsonEngine, MidpointCdsEngine,
+    AnalyticBachelierEngine, AnalyticBlack76Engine, AnalyticBlackScholesEngine,
+    AnalyticHestonEngine, BachelierSwaptionEngine, BinomialTreeEngine, BjerksundStenslandEngine,
+    BlackCapFloorEngine, BlackSwaptionEngine, DiscountingBondEngine, DiscountingSwapEngine,
+    Fd1dCrankNicolsonEngine, IsdaCdsEngine,
 };
 use quant_instruments::{
-    AmericanOption, BarrierKind, BarrierOption, CreditDefaultSwap, EuropeanOption, FixedRateBond,
-    PricingEngine, ProtectionSide,
+    AmericanOption, BarrierKind, BarrierOption, CapFloor, CapFloorKind, CreditDefaultSwap,
+    EuropeanOption, FixedRateBond, IndexSpec, PricingEngine, ProtectionSide, SwapSide, Swaption,
+    VanillaSwap,
 };
 use quant_market::{
-    compute_numerical_greeks, CurveId, HazardCurveId, MarketContext, NumericalGreeksConfig,
-    RiskTargets, SpotId, VolSurfaceId,
+    compute_numerical_greeks, CurveId, HazardCurveId, IndexId, MarketContext,
+    NumericalGreeksConfig, RiskTargets, SpotId, VolSurfaceId,
 };
-use quant_models::OptionKind;
+use quant_models::{
+    asian::asian_geometric_call,
+    lookback::{
+        lookback_fixed_strike_call, lookback_fixed_strike_put, lookback_floating_strike_call,
+        lookback_floating_strike_put,
+    },
+    OptionKind,
+};
 use quant_surfaces::FlatVol;
 use quantlib_sys::oracle;
 use quantlib_sys::{QlCalendar, QlDate, QlDayCount, QlOptionType};
@@ -276,6 +286,21 @@ fn run_suite_4_american_tree_and_fdm() -> SuiteScore {
     .unwrap()
     .npv;
 
+    // Also include BS2002 American Call & Put (S=100, K=100, r=5%, q=2%, sigma=20%, T=1Y)
+    let ctx_div = ctx.clone().with_curve("DIV", Arc::new(FlatCurve::new(0.02)));
+    let am_div_call = AmericanOption {
+        kind: OptionKind::Call,
+        dividend_curve_id: Some(CurveId::from("DIV")),
+        ..opt.clone()
+    };
+    let am_div_put = AmericanOption {
+        kind: OptionKind::Put,
+        dividend_curve_id: Some(CurveId::from("DIV")),
+        ..opt.clone()
+    };
+    let rust_bs02_c = BjerksundStenslandEngine.price(&am_div_call, &ctx_div).unwrap().npv;
+    let rust_bs02_p = BjerksundStenslandEngine.price(&am_div_put, &ctx_div).unwrap().npv;
+
     if oracle::HAS_QUANTLIB_CPP {
         let ql_crr =
             oracle::price_american_crr(QlOptionType::Put, 100.0, 100.0, 0.05, 0.0, 0.20, 365, 500)
@@ -284,16 +309,24 @@ fn run_suite_4_american_tree_and_fdm() -> SuiteScore {
             QlOptionType::Put, 100.0, 100.0, 0.05, 0.0, 0.20, 365, 250, 250,
         )
         .unwrap();
+        let ql_crr_div_c =
+            oracle::price_american_crr(QlOptionType::Call, 100.0, 100.0, 0.05, 0.02, 0.20, 365, 2000)
+                .unwrap();
+        let ql_crr_div_p =
+            oracle::price_american_crr(QlOptionType::Put, 100.0, 100.0, 0.05, 0.02, 0.20, 365, 2000)
+                .unwrap();
         record_err(&mut max_abs, &mut max_rel, rust_crr, ql_crr);
         record_err(&mut max_abs, &mut max_rel, rust_fdm, ql_fdm);
+        record_err(&mut max_abs, &mut max_rel, rust_bs02_c, ql_crr_div_c);
+        record_err(&mut max_abs, &mut max_rel, rust_bs02_p, ql_crr_div_p);
     } else {
         record_err(&mut max_abs, &mut max_rel, rust_fdm, rust_crr);
     }
 
     SuiteScore {
-        suite: "Suite 4: American / PDE / Trees".into(),
+        suite: "Suite 4: American / PDE / Trees / BS2002".into(),
         mode: if oracle::HAS_QUANTLIB_CPP { "quantlib-cpp" } else { "rust-only" }.into(),
-        cases: 2,
+        cases: 4,
         max_abs_err: max_abs,
         max_rel_err: max_rel,
         tolerance: tol,
@@ -342,10 +375,92 @@ fn run_suite_5_fixed_income_and_rates() -> SuiteScore {
         assert!(rust_npv > 98.0 && rust_npv < 102.0);
     }
 
+    // VanillaSwap (5Y Payer, 5% fixed vs 5% flat continuous curve, semiannual/semiannual)
+    let swap_d0 = NaiveDate::from_ymd_opt(2026, 1, 1).unwrap();
+    let swap_mat = NaiveDate::from_ymd_opt(2031, 1, 1).unwrap();
+    let usd_idx = IndexSpec {
+        id: IndexId::from("USD-6M"),
+        forward_curve_id: CurveId::from("USD"),
+        day_count: DayCountConvention::Act365F,
+        calendar: FinancialCalendar::WeekendsOnly,
+    };
+    let swap = VanillaSwap::from_schedule(
+        SwapSide::Payer,
+        swap_d0,
+        swap_mat,
+        1.0,
+        0.05,
+        Frequency::Semiannual,
+        Frequency::Semiannual,
+        FinancialCalendar::WeekendsOnly,
+        RollConvention::Unadjusted,
+        DayCountConvention::Act365F,
+        DayCountConvention::Act365F,
+        usd_idx.clone(),
+        "USD",
+    )
+    .unwrap();
+    let swap_ctx = MarketContext::new(swap_d0).with_curve("USD", Arc::new(FlatCurve::new(0.05)));
+    let rust_swap = DiscountingSwapEngine.price(&swap, &swap_ctx).unwrap();
+    let rust_fair = rust_swap.additional_results["fair_rate"];
+    if oracle::HAS_QUANTLIB_CPP {
+        let ql_swap = oracle::price_vanilla_swap(
+            QlDate::from_chrono(swap_d0),
+            5,
+            1.0,
+            0.05,
+            2,
+            2,
+            0.05,
+        )
+        .unwrap();
+        record_err(&mut max_abs, &mut max_rel, rust_swap.npv, ql_swap.npv);
+        record_err(&mut max_abs, &mut max_rel, rust_fair, ql_swap.fair_rate);
+    }
+
+    // Swaptions (1Y into 5Y Payer, Black & Bachelier)
+    let exp_date = NaiveDate::from_ymd_opt(2027, 1, 1).unwrap();
+    let mat_date = NaiveDate::from_ymd_opt(2032, 1, 1).unwrap();
+    let underlying = VanillaSwap::from_schedule(
+        SwapSide::Payer,
+        exp_date,
+        mat_date,
+        1.0,
+        0.05,
+        Frequency::Semiannual,
+        Frequency::Semiannual,
+        FinancialCalendar::WeekendsOnly,
+        RollConvention::Unadjusted,
+        DayCountConvention::Act365F,
+        DayCountConvention::Act365F,
+        usd_idx,
+        "USD",
+    )
+    .unwrap();
+    let swaption = Swaption {
+        expiry: exp_date,
+        underlying,
+        vol_surface_id: VolSurfaceId::from("SWPN_VOL"),
+    };
+    let swpn_ctx_black = MarketContext::new(swap_d0)
+        .with_curve("USD", Arc::new(FlatCurve::new(0.05)))
+        .with_vol_surface("SWPN_VOL", Arc::new(FlatVol { sigma: 0.25 }));
+    let swpn_ctx_bach = MarketContext::new(swap_d0)
+        .with_curve("USD", Arc::new(FlatCurve::new(0.05)))
+        .with_vol_surface("SWPN_VOL", Arc::new(FlatVol { sigma: 0.01 }));
+    let rust_swpn_black = BlackSwaptionEngine.price(&swaption, &swpn_ctx_black).unwrap().npv;
+    let rust_swpn_bach = BachelierSwaptionEngine.price(&swaption, &swpn_ctx_bach).unwrap().npv;
+    if oracle::HAS_QUANTLIB_CPP {
+        let ql_swpn_black = oracle::price_swaption_black(true, 1, 5, 0.05, 0.05, 0.25).unwrap();
+        let ql_swpn_bach = oracle::price_swaption_bachelier(true, 1, 5, 0.05, 0.05, 0.01).unwrap();
+        record_err(&mut max_abs, &mut max_rel, rust_swpn_black, ql_swpn_black);
+        record_err(&mut max_abs, &mut max_rel, rust_swpn_bach, ql_swpn_bach);
+    }
+
     SuiteScore {
         suite: "Suite 5: Fixed Income & Rates".into(),
         mode: if oracle::HAS_QUANTLIB_CPP { "quantlib-cpp" } else { "rust-only" }.into(),
-        cases: 1,
+        cases: 5,
         max_abs_err: max_abs,
         max_rel_err: max_rel,
         tolerance: tol,
@@ -354,7 +469,7 @@ fn run_suite_5_fixed_income_and_rates() -> SuiteScore {
 }
 
 fn run_suite_6_credit_cds() -> SuiteScore {
-    let tol = 1e-3;
+    let tol = 1e-6;
     let mut max_abs = 0.0;
     let mut max_rel = 0.0;
 
@@ -377,7 +492,7 @@ fn run_suite_6_credit_cds() -> SuiteScore {
             "ACME",
             Arc::new(HazardCurve::new(vec![5.0], vec![0.02]).unwrap()),
         );
-    let rust_cds = MidpointCdsEngine.price(&cds, &ctx).unwrap().npv;
+    let rust_cds = IsdaCdsEngine.price(&cds, &ctx).unwrap().npv;
     if oracle::HAS_QUANTLIB_CPP {
         let ql_cds = oracle::price_cds_midpoint(0.01, 0.40, 0.02, 0.03, 5).unwrap();
         record_err(&mut max_abs, &mut max_rel, rust_cds, ql_cds);
@@ -453,6 +568,166 @@ fn run_suite_7_risk_and_scenarios() -> SuiteScore {
     }
 }
 
+fn run_suite_8_exotics_and_bs2002() -> SuiteScore {
+    let tol = 1e-8;
+    let mut max_abs = 0.0;
+    let mut max_rel = 0.0;
+    let mut cases = 0;
+
+    let d0 = NaiveDate::from_ymd_opt(2026, 1, 1).unwrap();
+    let expiry = d0 + Duration::days(365);
+    let ctx = MarketContext::new(d0)
+        .with_spot("EQ", 100.0)
+        .with_curve("USD", Arc::new(FlatCurve::new(0.05)))
+        .with_curve("DIV", Arc::new(FlatCurve::new(0.02)))
+        .with_vol_surface("VOL", Arc::new(FlatVol { sigma: 0.20 }));
+
+    // 1. Barrier Put with S != K (Down-and-Out Put, S=100, K=105, H=85) + rebate
+    let bar_put = BarrierOption {
+        kind: OptionKind::Put,
+        barrier_kind: BarrierKind::DownOut,
+        strike: 105.0,
+        barrier: 85.0,
+        rebate: 3.0,
+        expiry,
+        day_count: DayCountConvention::Act365F,
+        spot_id: SpotId::from("EQ"),
+        discount_curve_id: CurveId::from("USD"),
+        dividend_curve_id: Some(CurveId::from("DIV")),
+        vol_surface_id: VolSurfaceId::from("VOL"),
+    };
+    let rust_bar_put = AnalyticBlackScholesEngine.price(&bar_put, &ctx).unwrap().npv;
+    if oracle::HAS_QUANTLIB_CPP {
+        let ql_bar_put = oracle::price_barrier(QlOptionType::Put, 1, 100.0, 105.0, 85.0, 3.0, 0.05, 0.02, 0.20, 365).unwrap();
+        record_err(&mut max_abs, &mut max_rel, rust_bar_put, ql_bar_put);
+    }
+    cases += 1;
+
+    // 2. Geometric Asian Call
+    let rust_asian = asian_geometric_call(100.0, 100.0, 0.05, 0.02, 0.20, 1.0).unwrap();
+    if oracle::HAS_QUANTLIB_CPP {
+        let ql_asian = oracle::price_asian_geometric(QlOptionType::Call, 100.0, 100.0, 0.05, 0.02, 0.20, 365).unwrap();
+        record_err(&mut max_abs, &mut max_rel, rust_asian, ql_asian);
+    }
+    cases += 1;
+
+    // 3. Lookbacks (Floating Call/Put & Fixed Call/Put)
+    let rust_lb_fl_c = lookback_floating_strike_call(100.0, 0.05, 0.02, 0.20, 1.0).unwrap();
+    let rust_lb_fl_p = lookback_floating_strike_put(100.0, 0.05, 0.02, 0.20, 1.0).unwrap();
+    let rust_lb_fx_c = lookback_fixed_strike_call(100.0, 105.0, 0.05, 0.02, 0.20, 1.0).unwrap();
+    let rust_lb_fx_p = lookback_fixed_strike_put(100.0, 95.0, 0.05, 0.02, 0.20, 1.0).unwrap();
+    if oracle::HAS_QUANTLIB_CPP {
+        let ql_lb_fl_c = oracle::price_lookback_floating(QlOptionType::Call, 100.0, 100.0, 0.05, 0.02, 0.20, 365).unwrap();
+        let ql_lb_fl_p = oracle::price_lookback_floating(QlOptionType::Put, 100.0, 100.0, 0.05, 0.02, 0.20, 365).unwrap();
+        let ql_lb_fx_c = oracle::price_lookback_fixed(QlOptionType::Call, 100.0, 105.0, 0.05, 0.02, 0.20, 365).unwrap();
+        let ql_lb_fx_p = oracle::price_lookback_fixed(QlOptionType::Put, 100.0, 95.0, 0.05, 0.02, 0.20, 365).unwrap();
+        record_err(&mut max_abs, &mut max_rel, rust_lb_fl_c, ql_lb_fl_c);
+        record_err(&mut max_abs, &mut max_rel, rust_lb_fl_p, ql_lb_fl_p);
+        record_err(&mut max_abs, &mut max_rel, rust_lb_fx_c, ql_lb_fx_c);
+        record_err(&mut max_abs, &mut max_rel, rust_lb_fx_p, ql_lb_fx_p);
+    }
+    cases += 4;
+
+    SuiteScore {
+        suite: "Suite 8: Exotics (Barrier/Asian/Lookback)".into(),
+        mode: if oracle::HAS_QUANTLIB_CPP { "quantlib-cpp" } else { "rust-only" }.into(),
+        cases,
+        max_abs_err: max_abs,
+        max_rel_err: max_rel,
+        tolerance: tol,
+        passed: max_abs <= tol,
+    }
+}
+
+fn run_suite_9_heston_and_capfloor() -> SuiteScore {
+    let tol = 1e-6;
+    let mut max_abs = 0.0;
+    let mut max_rel = 0.0;
+    let mut cases = 0;
+
+    let d0 = NaiveDate::from_ymd_opt(2026, 1, 1).unwrap();
+    let expiry = d0 + Duration::days(365);
+    let ctx = MarketContext::new(d0)
+        .with_spot("EQ", 100.0)
+        .with_curve("USD", Arc::new(FlatCurve::new(0.05)))
+        .with_curve("DIV", Arc::new(FlatCurve::new(0.02)))
+        .with_vol_surface("VOL", Arc::new(FlatVol { sigma: 0.25 }));
+
+    // 1. AnalyticHestonEngine Call & Put across strikes vs QuantLib AnalyticHestonEngine
+    let heston_eng = AnalyticHestonEngine {
+        v0: 0.04,
+        kappa: 1.5,
+        theta: 0.04,
+        sigma_v: 0.30,
+        rho: -0.70,
+    };
+    for (kind, ql_kind) in [(OptionKind::Call, QlOptionType::Call), (OptionKind::Put, QlOptionType::Put)] {
+        for strike in [90.0, 100.0, 110.0] {
+            let opt = EuropeanOption {
+                kind,
+                strike,
+                expiry,
+                day_count: DayCountConvention::Act365F,
+                spot_id: SpotId::from("EQ"),
+                discount_curve_id: CurveId::from("USD"),
+                dividend_curve_id: Some(CurveId::from("DIV")),
+                vol_surface_id: VolSurfaceId::from("VOL"),
+            };
+            let rust_h = heston_eng.price(&opt, &ctx).unwrap().npv;
+            if oracle::HAS_QUANTLIB_CPP {
+                let ql_h = oracle::price_heston_analytic(
+                    ql_kind, 100.0, strike, 0.05, 0.02, 0.04, 1.5, 0.04, 0.30, -0.70, 365,
+                )
+                .unwrap();
+                record_err(&mut max_abs, &mut max_rel, rust_h, ql_h);
+            }
+            cases += 1;
+        }
+    }
+
+    // 2. Cap & Floor (3Y quarterly, strike 5%, flat 5% curve, 25% Black vol) vs QuantLib BlackCapFloorEngine
+    let mat_3y = NaiveDate::from_ymd_opt(2029, 1, 1).unwrap();
+    let idx = IndexSpec {
+        id: IndexId::from("USD-3M"),
+        forward_curve_id: CurveId::from("USD"),
+        day_count: DayCountConvention::Act365F,
+        calendar: FinancialCalendar::WeekendsOnly,
+    };
+    for (cf_kind, is_cap) in [(CapFloorKind::Cap, true), (CapFloorKind::Floor, false)] {
+        let cap = CapFloor::from_schedule(
+            cf_kind,
+            d0,
+            mat_3y,
+            1.0,
+            0.05,
+            Frequency::Quarterly,
+            FinancialCalendar::WeekendsOnly,
+            RollConvention::Unadjusted,
+            DayCountConvention::Act365F,
+            idx.clone(),
+            "USD",
+            "VOL",
+        )
+        .unwrap();
+        let rust_cap = BlackCapFloorEngine.price(&cap, &ctx).unwrap().npv;
+        if oracle::HAS_QUANTLIB_CPP {
+            let ql_cap = oracle::price_cap_black(is_cap, 3, 0.05, 0.05, 0.25).unwrap();
+            record_err(&mut max_abs, &mut max_rel, rust_cap, ql_cap);
+        }
+        cases += 1;
+    }
+
+    SuiteScore {
+        suite: "Suite 9: Heston & Cap/Floor".into(),
+        mode: if oracle::HAS_QUANTLIB_CPP { "quantlib-cpp" } else { "rust-only" }.into(),
+        cases,
+        max_abs_err: max_abs,
+        max_rel_err: max_rel,
+        tolerance: tol,
+        passed: max_abs <= tol,
+    }
+}
+
 #[test]
 fn run_all_seven_parity_suites_and_emit_scorecard() {
     let scorecard = ParityScorecard {
@@ -465,6 +740,8 @@ fn run_all_seven_parity_suites_and_emit_scorecard() {
             run_suite_5_fixed_income_and_rates(),
             run_suite_6_credit_cds(),
             run_suite_7_risk_and_scenarios(),
+            run_suite_8_exotics_and_bs2002(),
+            run_suite_9_heston_and_capfloor(),
         ],
     };
 

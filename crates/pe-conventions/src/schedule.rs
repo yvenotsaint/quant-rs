@@ -113,6 +113,58 @@ pub struct SchedulePeriod {
     pub accrual_fraction: f64,
 }
 
+/// Return the next ISDA 20th IMM date (Mar 20, Jun 20, Sep 20, Dec 20) strictly after `date`
+/// (or on `date` if `include_today` is true and `date` is already a 20th IMM date).
+pub fn next_twentieth_imm(date: NaiveDate, include_today: bool) -> NaiveDate {
+    let imm_months = [3u32, 6, 9, 12];
+    let y = date.year();
+    for &m in &imm_months {
+        let cand = NaiveDate::from_ymd_opt(y, m, 20).unwrap();
+        if (include_today && cand >= date) || (!include_today && cand > date) {
+            return cand;
+        }
+    }
+    NaiveDate::from_ymd_opt(y + 1, 3, 20).unwrap()
+}
+
+/// Generate an ISDA `TwentiethIMM` quarterly CDS schedule from `effective` through
+/// the next 20th IMM date on or after `termination` (matching QuantLib `DateGeneration::TwentiethIMM`).
+pub fn generate_imm_schedule(
+    effective: NaiveDate,
+    termination: NaiveDate,
+    day_count: DayCountConvention,
+) -> Result<Vec<SchedulePeriod>, ConventionError> {
+    if termination <= effective {
+        return Err(ConventionError::InvalidSchedule(
+            "termination must be after effective".into(),
+        ));
+    }
+    let final_imm = next_twentieth_imm(termination, true);
+    let mut dates = vec![effective];
+    let mut cur = next_twentieth_imm(effective, false);
+    while cur < final_imm {
+        dates.push(cur);
+        cur = next_twentieth_imm(cur, false);
+    }
+    if *dates.last().unwrap() < final_imm {
+        dates.push(final_imm);
+    }
+    let mut periods = Vec::with_capacity(dates.len().saturating_sub(1));
+    for w in dates.windows(2) {
+        let s = w[0];
+        let e = w[1];
+        periods.push(SchedulePeriod {
+            unadjusted_start: s,
+            unadjusted_end: e,
+            accrual_start: s,
+            accrual_end: e,
+            payment_date: e,
+            accrual_fraction: day_count.year_fraction(s, e),
+        });
+    }
+    Ok(periods)
+}
+
 /// Generate a dated, business-day-adjusted accrual & payment schedule.
 pub fn generate_dated_schedule<C: HolidayCalendar + ?Sized>(
     effective: NaiveDate,

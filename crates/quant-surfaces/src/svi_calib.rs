@@ -58,6 +58,7 @@ pub fn calibrate_svi(input: &SviCalibInput) -> Result<SviCalibResult, SurfaceErr
         .sum::<f64>()
         / input.market_vols.len() as f64;
 
+    // Full-rank 5D simplex requires n + 1 = 6 vertices
     let initial = [
         SviParams {
             a: avg_var * 0.5,
@@ -86,6 +87,20 @@ pub fn calibrate_svi(input: &SviCalibInput) -> Result<SviCalibResult, SurfaceErr
             rho: -0.1,
             m: 0.0,
             sigma: 0.25,
+        },
+        SviParams {
+            a: avg_var * 0.6,
+            b: 0.12,
+            rho: -0.4,
+            m: 0.03,
+            sigma: 0.18,
+        },
+        SviParams {
+            a: avg_var * 0.45,
+            b: 0.20,
+            rho: 0.2,
+            m: -0.03,
+            sigma: 0.35,
         },
     ];
 

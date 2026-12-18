@@ -103,6 +103,12 @@ pub struct QlEuropeanResult {
     pub rho: f64,
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub struct QlSwapResult {
+    pub npv: f64,
+    pub fair_rate: f64,
+}
+
 // ── cxx bridge (build-ql only) ────────────────────────────────────────────
 
 #[cfg(feature = "build-ql")]
@@ -284,6 +290,160 @@ pub mod oracle {
     ) -> Result<f64, QlError> {
         Err(QlError::NotInitialized)
     }
+
+    #[cfg(feature = "build-ql")]
+    pub fn price_american_bs2002(
+        kind: QlOptionType, spot: f64, strike: f64, r: f64, q: f64, sigma: f64, t_days: i32,
+    ) -> Result<f64, QlError> {
+        Ok(ffi::ql_price_american_bs2002(kind as i32, spot, strike, r, q, sigma, t_days))
+    }
+
+    #[cfg(not(feature = "build-ql"))]
+    pub fn price_american_bs2002(
+        _kind: QlOptionType, _spot: f64, _strike: f64, _r: f64, _q: f64, _sigma: f64, _t_days: i32,
+    ) -> Result<f64, QlError> {
+        Err(QlError::NotInitialized)
+    }
+
+    #[cfg(feature = "build-ql")]
+    #[allow(clippy::too_many_arguments)]
+    pub fn price_vanilla_swap(
+        val: QlDate, tenor_years: i32, notional: f64, fixed_rate: f64,
+        fixed_freq: i32, float_freq: i32, flat_rate: f64,
+    ) -> Result<QlSwapResult, QlError> {
+        let res = ffi::ql_price_vanilla_swap(
+            val.year, val.month as i32, val.day as i32,
+            tenor_years, notional, fixed_rate, fixed_freq, float_freq, flat_rate,
+        );
+        Ok(QlSwapResult { npv: res.npv, fair_rate: res.fair_rate })
+    }
+
+    #[cfg(not(feature = "build-ql"))]
+    #[allow(clippy::too_many_arguments)]
+    pub fn price_vanilla_swap(
+        _val: QlDate, _tenor_years: i32, _notional: f64, _fixed_rate: f64,
+        _fixed_freq: i32, _float_freq: i32, _flat_rate: f64,
+    ) -> Result<QlSwapResult, QlError> {
+        Err(QlError::NotInitialized)
+    }
+
+    #[cfg(feature = "build-ql")]
+    pub fn price_swaption_black(
+        is_payer: bool, expiry_years: i32, tenor_years: i32, strike: f64, flat_rate: f64, vol: f64,
+    ) -> Result<f64, QlError> {
+        Ok(ffi::ql_price_swaption_black(is_payer, expiry_years, tenor_years, strike, flat_rate, vol))
+    }
+
+    #[cfg(not(feature = "build-ql"))]
+    pub fn price_swaption_black(
+        _is_payer: bool, _expiry_years: i32, _tenor_years: i32, _strike: f64, _flat_rate: f64, _vol: f64,
+    ) -> Result<f64, QlError> {
+        Err(QlError::NotInitialized)
+    }
+
+    #[cfg(feature = "build-ql")]
+    pub fn price_swaption_bachelier(
+        is_payer: bool, expiry_years: i32, tenor_years: i32, strike: f64, flat_rate: f64, vol_n: f64,
+    ) -> Result<f64, QlError> {
+        Ok(ffi::ql_price_swaption_bachelier(is_payer, expiry_years, tenor_years, strike, flat_rate, vol_n))
+    }
+
+    #[cfg(not(feature = "build-ql"))]
+    pub fn price_swaption_bachelier(
+        _is_payer: bool, _expiry_years: i32, _tenor_years: i32, _strike: f64, _flat_rate: f64, _vol_n: f64,
+    ) -> Result<f64, QlError> {
+        Err(QlError::NotInitialized)
+    }
+
+    #[cfg(feature = "build-ql")]
+    pub fn price_asian_geometric(
+        kind: QlOptionType, spot: f64, strike: f64, r: f64, q: f64, sigma: f64, t_days: i32,
+    ) -> Result<f64, QlError> {
+        Ok(ffi::ql_price_asian_geometric(kind as i32, spot, strike, r, q, sigma, t_days))
+    }
+
+    #[cfg(not(feature = "build-ql"))]
+    pub fn price_asian_geometric(
+        _kind: QlOptionType, _spot: f64, _strike: f64, _r: f64, _q: f64, _sigma: f64, _t_days: i32,
+    ) -> Result<f64, QlError> {
+        Err(QlError::NotInitialized)
+    }
+
+    #[cfg(feature = "build-ql")]
+    pub fn price_lookback_floating(
+        kind: QlOptionType, spot: f64, minmax: f64, r: f64, q: f64, sigma: f64, t_days: i32,
+    ) -> Result<f64, QlError> {
+        Ok(ffi::ql_price_lookback_floating(kind as i32, spot, minmax, r, q, sigma, t_days))
+    }
+
+    #[cfg(not(feature = "build-ql"))]
+    pub fn price_lookback_floating(
+        _kind: QlOptionType, _spot: f64, _minmax: f64, _r: f64, _q: f64, _sigma: f64, _t_days: i32,
+    ) -> Result<f64, QlError> {
+        Err(QlError::NotInitialized)
+    }
+
+    #[cfg(feature = "build-ql")]
+    pub fn price_lookback_fixed(
+        kind: QlOptionType, spot: f64, strike: f64, r: f64, q: f64, sigma: f64, t_days: i32,
+    ) -> Result<f64, QlError> {
+        Ok(ffi::ql_price_lookback_fixed(kind as i32, spot, strike, r, q, sigma, t_days))
+    }
+
+    #[cfg(not(feature = "build-ql"))]
+    pub fn price_lookback_fixed(
+        _kind: QlOptionType, _spot: f64, _strike: f64, _r: f64, _q: f64, _sigma: f64, _t_days: i32,
+    ) -> Result<f64, QlError> {
+        Err(QlError::NotInitialized)
+    }
+
+    #[cfg(feature = "build-ql")]
+    #[allow(clippy::too_many_arguments)]
+    pub fn price_heston_analytic(
+        kind: QlOptionType, spot: f64, strike: f64, r: f64, q: f64,
+        v0: f64, kappa: f64, theta: f64, sigma_v: f64, rho: f64, t_days: i32,
+    ) -> Result<f64, QlError> {
+        Ok(ffi::ql_price_heston_analytic(
+            kind as i32, spot, strike, r, q, v0, kappa, theta, sigma_v, rho, t_days,
+        ))
+    }
+
+    #[cfg(not(feature = "build-ql"))]
+    #[allow(clippy::too_many_arguments)]
+    pub fn price_heston_analytic(
+        _kind: QlOptionType, _spot: f64, _strike: f64, _r: f64, _q: f64,
+        _v0: f64, _kappa: f64, _theta: f64, _sigma_v: f64, _rho: f64, _t_days: i32,
+    ) -> Result<f64, QlError> {
+        Err(QlError::NotInitialized)
+    }
+
+    #[cfg(feature = "build-ql")]
+    pub fn price_cap_black(
+        is_cap: bool, tenor_years: i32, strike: f64, flat_rate: f64, vol: f64,
+    ) -> Result<f64, QlError> {
+        Ok(ffi::ql_price_cap_black(is_cap, tenor_years, strike, flat_rate, vol))
+    }
+
+    #[cfg(not(feature = "build-ql"))]
+    pub fn price_cap_black(
+        _is_cap: bool, _tenor_years: i32, _strike: f64, _flat_rate: f64, _vol: f64,
+    ) -> Result<f64, QlError> {
+        Err(QlError::NotInitialized)
+    }
+
+    #[cfg(feature = "build-ql")]
+    pub fn implied_vol_bs(
+        kind: QlOptionType, target_price: f64, spot: f64, strike: f64, r: f64, q: f64, t_days: i32,
+    ) -> Result<f64, QlError> {
+        Ok(ffi::ql_implied_vol_bs(kind as i32, target_price, spot, strike, r, q, t_days))
+    }
+
+    #[cfg(not(feature = "build-ql"))]
+    pub fn implied_vol_bs(
+        _kind: QlOptionType, _target_price: f64, _spot: f64, _strike: f64, _r: f64, _q: f64, _t_days: i32,
+    ) -> Result<f64, QlError> {
+        Err(QlError::NotInitialized)
+    }
 }
 
 // ── Per-thread QuantLib context (build-ql only) ──────────────────────────
@@ -372,14 +532,25 @@ pub fn price_european(
     maturity_date: QlDate,
     valuation_date: QlDate,
 ) -> Result<QlEuropeanResult, QlError> {
-    let t = {
-        let v = valuation_date.to_chrono();
-        let m = maturity_date.to_chrono();
-        (m - v).num_days() as f64 / 365.0
-    };
-    if t <= 0.0 {
+    let days = (maturity_date.to_chrono() - valuation_date.to_chrono()).num_days();
+    if days <= 0 {
         return Err(QlError::QlError("maturity must be after valuation".into()));
     }
+    #[cfg(feature = "build-ql")]
+    {
+        return oracle::price_european_bs(
+            option_type,
+            spot,
+            strike,
+            risk_free_rate,
+            dividend_yield,
+            volatility,
+            days as i32,
+        );
+    }
+    #[cfg(not(feature = "build-ql"))]
+    {
+    let t = days as f64 / 365.0;
     let sqrt_t = t.sqrt();
     let d1 = ((spot / strike).ln()
         + (risk_free_rate - dividend_yield + 0.5 * volatility * volatility) * t)
@@ -427,8 +598,10 @@ pub fn price_european(
         theta,
         rho,
     })
+    }
 }
 
+#[cfg(not(feature = "build-ql"))]
 fn erf(x: f64) -> f64 {
     let a1 = 0.254829592;
     let a2 = -0.284496736;
@@ -468,7 +641,7 @@ fn erf(x: f64) -> f64 {
 ///
 /// Returns `None` if the solver does not converge or inputs are invalid.
 pub fn implied_vol_ql(
-    ctx: &impl std::fmt::Debug,
+    _ctx: &impl std::fmt::Debug,
     option_type: QlOptionType,
     target_price: f64,
     spot: f64,
@@ -478,23 +651,34 @@ pub fn implied_vol_ql(
     maturity_date: QlDate,
     valuation_date: QlDate,
 ) -> Option<f64> {
-    {
-        let v = valuation_date.to_chrono();
-        let m = maturity_date.to_chrono();
-        let days = (m - v).num_days();
-        if days <= 0 {
-            return None;
-        }
+    let days = (maturity_date.to_chrono() - valuation_date.to_chrono()).num_days();
+    if days <= 0 {
+        return None;
     }
     if target_price <= 0.0 || spot <= 0.0 || strike <= 0.0 {
         return None;
     }
+    #[cfg(feature = "build-ql")]
+    {
+        return oracle::implied_vol_bs(
+            option_type,
+            target_price,
+            spot,
+            strike,
+            risk_free_rate,
+            dividend_yield,
+            days as i32,
+        )
+        .ok();
+    }
+    #[cfg(not(feature = "build-ql"))]
+    {
 
     // Newton-Raphson: σ_{n+1} = σ_n − (price(σ_n) − target) / vega(σ_n).
     let mut sigma = 0.3_f64;
     for _ in 0..50 {
         let r = price_european(
-            ctx,
+            _ctx,
             option_type,
             spot,
             strike,
@@ -518,6 +702,7 @@ pub fn implied_vol_ql(
         }
     }
     None
+    }
 }
 
 /// HW1F / callable-bond OAS bridge (Phase 4).
@@ -545,7 +730,8 @@ fn ql_day_count_enum(dc: QlDayCount) -> i32 {
         QlDayCount::Actual360 => 0,
         QlDayCount::Actual365Fixed => 1,
         QlDayCount::Thirty360 => 2,
-        QlDayCount::ActualActualISDA | QlDayCount::ActualActualICMA => 3,
+        QlDayCount::ActualActualISDA => 3,
+        QlDayCount::ActualActualICMA => 4,
     }
 }
 

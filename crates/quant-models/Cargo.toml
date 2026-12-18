@@ -20,10 +20,10 @@ serde = { workspace = true }
 thiserror = { workspace = true }
 quant-surfaces = { workspace = true }
 quant-credit = { workspace = true }
+quant-calib = { workspace = true }
 
 [dev-dependencies]
 quant-mc = { path = "../quant-mc" }
 quant-pde = { path = "../quant-pde" }
 quant-rates-models = { path = "../quant-rates-models" }
-quant-calib = { path = "../quant-calib" }
 quant-curves = { path = "../quant-curves" }

@@ -1200,6 +1200,7 @@ pub mod credit_re;
 pub mod dividend_swap;
 pub mod futures;
 pub mod garman_kohlhagen;
+pub mod heston_analytic;
 pub mod inflation;
 pub mod inverse_option;
 pub mod lookback;

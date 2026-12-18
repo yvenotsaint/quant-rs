@@ -189,6 +189,12 @@ impl LocalVolSurface {
     }
 }
 
+impl crate::VolSurface for LocalVolSurface {
+    fn implied_vol(&self, strike: f64, expiry: f64) -> f64 {
+        self.local_vol(strike, expiry)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -4,7 +4,9 @@
 //! market implied volatilities across expiries and strikes.
 
 use crate::de::{differential_evolution, DiffEvolConfig};
-use crate::heston::{heston_paths, implied_vol_from_mc, HestonParams};
+use crate::heston::{heston_paths_with_maturity, implied_vol_from_mc, HestonParams};
+#[cfg(test)]
+use crate::heston::heston_paths;
 use crate::McError;
 
 /// Calibration input: market implied vols at (expiry, strike, vol) triples.
@@ -48,17 +50,31 @@ fn heston_ssr(params: &[f64], input: &HestonCalibInput) -> f64 {
         mu: input.rate,
     };
 
-    let paths = match heston_paths(heston, input.mc_steps, input.n_mc_paths, input.seed) {
+    let max_expiry = input
+        .market_vols
+        .iter()
+        .map(|&(e, _, _)| e)
+        .fold(0.0_f64, f64::max)
+        .max(1e-4);
+
+    let paths = match heston_paths_with_maturity(
+        heston,
+        max_expiry,
+        input.mc_steps,
+        input.n_mc_paths,
+        input.seed,
+    ) {
         Ok(p) => p,
-        // Unreachable after calibrate_heston's upfront validation; rank the
-        // candidate worst instead of laundering a failure into a fake fit.
         Err(_) => return f64::INFINITY,
     };
 
     let mut ssr = 0.0;
     for &(expiry, strike, mkt_vol) in &input.market_vols {
-        let terminal: Vec<f64> = paths.iter().map(|p| *p.last().unwrap()).collect();
-        let mc_vol = implied_vol_from_mc(&terminal, input.spot, strike, expiry, input.rate);
+        let idx = ((expiry / max_expiry) * input.mc_steps as f64)
+            .round()
+            .clamp(1.0, input.mc_steps as f64) as usize;
+        let slice_spots: Vec<f64> = paths.iter().map(|p| p[idx]).collect();
+        let mc_vol = implied_vol_from_mc(&slice_spots, input.spot, strike, expiry, input.rate);
         ssr += (mc_vol - mkt_vol).powi(2);
     }
     ssr

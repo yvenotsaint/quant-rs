@@ -55,7 +55,7 @@ impl BinomialTreeEngine {
         sigma: f64,
         t: f64,
         american: bool,
-    ) -> Result<f64, EngineError> {
+    ) -> Result<(f64, Option<quant_models::Greeks>), EngineError> {
         if self.steps == 0 {
             return Err(EngineError::InvalidInput("tree steps must be > 0".into()));
         }
@@ -66,8 +66,20 @@ impl BinomialTreeEngine {
             OptionKind::Call => (s - strike).max(0.0),
             OptionKind::Put => (strike - s).max(0.0),
         };
-        if t <= 0.0 || sigma <= 0.0 {
-            return Ok(intrinsic(spot));
+        if t <= 0.0 {
+            return Ok((intrinsic(spot), None));
+        }
+        if sigma <= 0.0 {
+            let fwd_intr = match kind {
+                OptionKind::Call => (spot * (-q * t).exp() - strike * (-r * t).exp()).max(0.0),
+                OptionKind::Put => (strike * (-r * t).exp() - spot * (-q * t).exp()).max(0.0),
+            };
+            let px = if american {
+                intrinsic(spot).max(fwd_intr)
+            } else {
+                fwd_intr
+            };
+            return Ok((px, None));
         }
 
         let n = self.steps;
@@ -112,6 +124,12 @@ impl BinomialTreeEngine {
             *val = intrinsic(s_t);
         }
 
+        let mut v_20 = 0.0;
+        let mut v_21 = 0.0;
+        let mut v_22 = 0.0;
+        let mut v_10 = 0.0;
+        let mut v_11 = 0.0;
+
         for i in (0..n).rev() {
             for j in 0..=i {
                 let hold = disc * (p * values[j + 1] + (1.0 - p) * values[j]);
@@ -122,9 +140,43 @@ impl BinomialTreeEngine {
                     hold
                 };
             }
+            if i == 2 {
+                v_20 = values[0];
+                v_21 = values[1];
+                v_22 = values[2];
+            } else if i == 1 {
+                v_10 = values[0];
+                v_11 = values[1];
+            }
         }
 
-        Ok(values[0])
+        let price = values[0];
+        let greeks = if n >= 2 {
+            let s_11 = spot * u;
+            let s_10 = spot * d;
+            let s_22 = spot * u * u;
+            let s_21 = spot * u * d;
+            let s_20 = spot * d * d;
+            let delta = (v_11 - v_10) / (s_11 - s_10);
+            let delta_up = (v_22 - v_21) / (s_22 - s_21);
+            let delta_dn = (v_21 - v_20) / (s_21 - s_20);
+            let gamma = (delta_up - delta_dn) / (0.5 * (s_22 - s_20));
+            let theta = (v_21 - price) / (2.0 * dt);
+            Some(quant_models::Greeks {
+                price,
+                delta,
+                gamma,
+                vega: 0.0,
+                theta,
+                rho: 0.0,
+                epsilon_q: 0.0,
+                epsilon_discrete: 0.0,
+            })
+        } else {
+            None
+        };
+
+        Ok((price, greeks))
     }
 }
 
@@ -152,8 +204,11 @@ impl PricingEngine<EuropeanOption> for BinomialTreeEngine {
             None => 0.0,
         };
         let sigma = ctx.vol_surface(&opt.vol_surface_id)?.implied_vol(opt.strike, t);
-        let npv = self.price_lattice(opt.kind, spot, opt.strike, r, q, sigma, t, false)?;
-        Ok(PricingResult::from_npv(npv).with_result("tree_steps", self.steps as f64))
+        let (npv, greeks) =
+            self.price_lattice(opt.kind, spot, opt.strike, r, q, sigma, t, false)?;
+        let mut res = PricingResult::from_npv(npv).with_result("tree_steps", self.steps as f64);
+        res.greeks = greeks;
+        Ok(res)
     }
 }
 
@@ -181,7 +236,10 @@ impl PricingEngine<AmericanOption> for BinomialTreeEngine {
             None => 0.0,
         };
         let sigma = ctx.vol_surface(&opt.vol_surface_id)?.implied_vol(opt.strike, t);
-        let npv = self.price_lattice(opt.kind, spot, opt.strike, r, q, sigma, t, true)?;
-        Ok(PricingResult::from_npv(npv).with_result("tree_steps", self.steps as f64))
+        let (npv, greeks) =
+            self.price_lattice(opt.kind, spot, opt.strike, r, q, sigma, t, true)?;
+        let mut res = PricingResult::from_npv(npv).with_result("tree_steps", self.steps as f64);
+        res.greeks = greeks;
+        Ok(res)
     }
 }

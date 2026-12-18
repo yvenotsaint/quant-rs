@@ -89,7 +89,8 @@ pub fn flows_bullet_from_statics(
         let y = payment.year();
         let m = payment.month() as i32 - months_per_period;
         let (new_y, new_m) = if m <= 0 { (y - 1, m + 12) } else { (y, m) };
-        payment = NaiveDate::from_ymd_opt(new_y, new_m as u32, payment.day())
+        let max_d = crate::day_count::days_in_month(new_y, new_m as u32);
+        payment = NaiveDate::from_ymd_opt(new_y, new_m as u32, payment.day().min(max_d))
             .unwrap_or(payment - Duration::days(30));
     }
 

@@ -96,11 +96,14 @@ pub fn cubic_spline_interp(xs: &[f64], ys: &[f64], x: f64) -> Result<f64, MathEr
     Ok(ys[idx] + b[idx] * dx + c[idx] * dx * dx + d[idx] * dx * dx * dx)
 }
 
-/// Monotone-preserving Hermite/cubic interpolation with flat extrapolation.
+/// Monotone-preserving cubic Hermite interpolation (Fritsch-Carlson) with flat extrapolation.
 pub fn monotone_convex_interp(xs: &[f64], ys: &[f64], x: f64) -> Result<f64, MathError> {
     let n = xs.len();
-    if n != ys.len() || n < 3 {
+    if n != ys.len() || n < 2 {
         return Err(MathError::TooFewPoints);
+    }
+    if n == 2 {
+        return linear_interp(xs, ys, x);
     }
     if x <= xs[0] {
         return Ok(ys[0]);
@@ -137,12 +140,93 @@ pub fn monotone_convex_interp(xs: &[f64], ys: &[f64], x: f64) -> Result<f64, Mat
     let t = (x - xs[idx]) / h;
     let t2 = t * t;
     let t3 = t2 * t;
-    let a = d_i * h - (ys[idx + 1] - ys[idx]);
-    let b = -d_ip1 * h + (ys[idx + 1] - ys[idx]);
-    let raw = ys[idx] + d_i * h * t + (3.0 * a - 2.0 * b + b * t) * t2 + (-2.0 * a + b) * t3;
-    let lo = ys[idx].min(ys[idx + 1]);
-    let hi = ys[idx].max(ys[idx + 1]);
-    Ok(raw.max(lo).min(hi))
+    let h00 = 2.0 * t3 - 3.0 * t2 + 1.0;
+    let h10 = t3 - 2.0 * t2 + t;
+    let h01 = -2.0 * t3 + 3.0 * t2;
+    let h11 = t3 - t2;
+    Ok(h00 * ys[idx] + h10 * h * d_i + h01 * ys[idx + 1] + h11 * h * d_ip1)
+}
+
+/// 1D Brent's method root finder (bracketed superlinear convergence, matching QuantLib `Brent`).
+pub fn brent<F>(f: F, mut a: f64, mut b: f64, tol: f64, max_iter: usize) -> Result<f64, MathError>
+where
+    F: Fn(f64) -> f64,
+{
+    let mut fa = f(a);
+    let mut fb = f(b);
+    if fa.abs() <= tol {
+        return Ok(a);
+    }
+    if fb.abs() <= tol {
+        return Ok(b);
+    }
+    if fa * fb > 0.0 {
+        return Err(MathError::Domain("root not bracketed".into()));
+    }
+    let mut c = a;
+    let mut fc = fa;
+    let mut d = b - a;
+    let mut e = d;
+
+    for _ in 0..max_iter {
+        if (fb > 0.0 && fc > 0.0) || (fb < 0.0 && fc < 0.0) {
+            c = a;
+            fc = fa;
+            d = b - a;
+            e = d;
+        }
+        if fc.abs() < fb.abs() {
+            a = b;
+            b = c;
+            c = a;
+            fa = fb;
+            fb = fc;
+            fc = fa;
+        }
+        let tol1 = 2.0 * f64::EPSILON * b.abs() + 0.5 * tol;
+        let xm = 0.5 * (c - b);
+        if xm.abs() <= tol1 || fb.abs() <= tol {
+            return Ok(b);
+        }
+        if e.abs() >= tol1 && fa.abs() > fb.abs() {
+            let s = fb / fa;
+            let (mut p, mut q) = if (a - c).abs() < f64::EPSILON {
+                (2.0 * xm * s, 1.0 - s)
+            } else {
+                let q_r = fa / fc;
+                let r = fb / fc;
+                (
+                    s * (2.0 * xm * q_r * (q_r - r) - (b - a) * (r - 1.0)),
+                    (q_r - 1.0) * (r - 1.0) * (s - 1.0),
+                )
+            };
+            if p > 0.0 {
+                q = -q;
+            }
+            p = p.abs();
+            let min1 = 3.0 * xm * q - (tol1 * q).abs();
+            let min2 = (e * q).abs();
+            if 2.0 * p < min1.min(min2) {
+                e = d;
+                d = p / q;
+            } else {
+                d = xm;
+                e = d;
+            }
+        } else {
+            d = xm;
+            e = d;
+        }
+        a = b;
+        fa = fb;
+        if d.abs() > tol1 {
+            b += d;
+        } else {
+            b += if xm >= 0.0 { tol1 } else { -tol1 };
+        }
+        fb = f(b);
+    }
+    Err(MathError::Domain("brent did not converge".into()))
 }
 
 /// 1D Newton-Raphson root finder.

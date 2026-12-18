@@ -248,22 +248,30 @@ fn act_act_icma_notional(start: NaiveDate, end: NaiveDate) -> f64 {
     act_act_icma_period(start, end, start, ref_end, 1.0)
 }
 
-/// ISDA 30/360 US Bond Basis (`30/360`).
+/// ISDA/NASD 30/360 US Bond Basis (`30/360`), including the February end-of-month rule.
 pub fn thirty_360_us(start: NaiveDate, end: NaiveDate) -> f64 {
     if end <= start {
         return 0.0;
     }
-    let d1 = if start.day() == 31 { 30 } else { start.day() } as i64;
-    let d2 = if end.day() == 31 && d1 >= 30 {
-        30
-    } else {
-        end.day()
-    } as i64;
+    let is_last_feb = |d: NaiveDate| -> bool {
+        d.month() == 2 && d.day() == days_in_month(d.year(), 2)
+    };
+    let mut d1 = start.day();
+    let mut d2 = end.day();
+    if is_last_feb(start) && is_last_feb(end) {
+        d2 = 30;
+    }
+    if is_last_feb(start) || d1 == 31 {
+        d1 = 30;
+    }
+    if d2 == 31 && d1 >= 30 {
+        d2 = 30;
+    }
     let y1 = start.year() as i64;
     let y2 = end.year() as i64;
     let m1 = start.month() as i64;
     let m2 = end.month() as i64;
-    (360 * (y2 - y1) + 30 * (m2 - m1) + (d2 - d1)) as f64 / 360.0
+    (360 * (y2 - y1) + 30 * (m2 - m1) + (d2 as i64 - d1 as i64)) as f64 / 360.0
 }
 
 /// Eurobond Basis `30E/360`.

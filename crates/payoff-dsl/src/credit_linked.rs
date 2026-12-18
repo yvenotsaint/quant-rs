@@ -35,18 +35,31 @@ pub fn evaluate_credit_linked_note(
     };
 
     let mut cashflows = Vec::new();
-    let mut accrued = 0.0;
 
     if tau <= final_t as f64 {
+        let mut last_cpn_t = 0.0_f64;
         for &t in coupon_dates {
             if tau > t as f64 {
                 let cpn = notional * coupon_rate;
-                accrued += cpn;
                 cashflows.push(Cashflow {
                     t,
                     amount: cpn,
                     ccy: ccy.to_string(),
                 });
+                last_cpn_t = t as f64;
+            } else {
+                // Accrual-on-default fraction of the current coupon period
+                let period = (t as f64 - last_cpn_t).max(1.0);
+                let frac = ((tau - last_cpn_t) / period).clamp(0.0, 1.0);
+                let accr_cpn = notional * coupon_rate * frac;
+                if accr_cpn > 0.0 {
+                    cashflows.push(Cashflow {
+                        t: tau.ceil() as u32,
+                        amount: accr_cpn,
+                        ccy: ccy.to_string(),
+                    });
+                }
+                break;
             }
         }
         let recovery = recovery_rates.get(trigger_idx).copied().unwrap_or(0.0);
@@ -58,7 +71,6 @@ pub fn evaluate_credit_linked_note(
             amount: (notional - loss).max(0.0),
             ccy: ccy.to_string(),
         });
-        let _ = accrued;
     } else {
         for &t in coupon_dates {
             cashflows.push(Cashflow {

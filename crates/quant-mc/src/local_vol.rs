@@ -7,6 +7,12 @@ pub trait LocalVolSurface {
     fn local_vol(&self, strike: f64, expiry: f64) -> f64;
 }
 
+impl LocalVolSurface for quant_surfaces::local_vol::LocalVolSurface {
+    fn local_vol(&self, strike: f64, expiry: f64) -> f64 {
+        quant_surfaces::local_vol::LocalVolSurface::local_vol(self, strike, expiry)
+    }
+}
+
 /// Generate local-vol paths via Euler-Maruyama.
 ///
 /// At each step, Dupire `σ_loc(S[i], t[i])` is looked up via the
@@ -31,16 +37,17 @@ pub fn local_vol_paths(
     }
     let dt = maturity / steps as f64;
     let sqrt_dt = dt.sqrt();
-    let n_full = (n_paths + 1) / 2;
+    let n_full = n_paths.div_ceil(2);
     let mut rng_state = seed | 1;
     let mut paths = Vec::with_capacity(n_paths);
 
     for _ in 0..n_full {
+        let mut anti_rng_state = rng_state;
         let path = simulate_lv_path(surface, s0, rate, steps, dt, sqrt_dt, &mut rng_state, false);
         paths.push(path);
         if paths.len() < n_paths {
             let anti_path =
-                simulate_lv_path(surface, s0, rate, steps, dt, sqrt_dt, &mut rng_state, true);
+                simulate_lv_path(surface, s0, rate, steps, dt, sqrt_dt, &mut anti_rng_state, true);
             paths.push(anti_path);
         }
     }

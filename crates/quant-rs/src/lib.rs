@@ -72,15 +72,17 @@ pub mod prelude {
     pub use quant_curves::{Curve, FlatCurve, PiecewiseYieldCurve, RateHelper, ZeroCurve};
     pub use quant_engines::{
         AnalyticBachelierEngine, AnalyticBlack76Engine, AnalyticBlackScholesEngine,
-        BachelierSwaptionEngine, BinomialTreeEngine, BinomialTreeKind, BjerksundStenslandEngine,
-        BlackSwaptionEngine, DiscountingBondEngine, DiscountingSwapEngine, Fd1dCrankNicolsonEngine,
-        McGbmEngine, MidpointCdsEngine, PayoffDslMcEngine,
+        AnalyticHestonEngine, BachelierCapFloorEngine, BachelierSwaptionEngine, BinomialTreeEngine,
+        BinomialTreeKind, BjerksundStenslandEngine, BlackCapFloorEngine, BlackSwaptionEngine,
+        DiscountingBondEngine, DiscountingSwapEngine, Fd1dCrankNicolsonEngine, IsdaCdsEngine,
+        McGbmEngine, McLocalVolEngine, MidpointCdsEngine, PayoffDslMcEngine,
     };
     pub use quant_instruments::{
-        AmericanOption, BarrierKind, BarrierOption, CashFlow, CreditDefaultSwap, DigitalOption,
-        EngineError, EuropeanOption, FixedRateBond, FloatingRateBond, IndexSpec, Instrument, Leg,
-        MarketDep, OisSwap, PricingEngine, PricingResult, ProtectionSide, StructuredNote, SwapSide,
-        Swaption, VanillaSwap, ZeroCouponBond,
+        AmericanOption, BarrierKind, BarrierOption, CapFloor, CapFloorKind, CashFlow,
+        CreditDefaultSwap, DigitalOption, EngineError, EuropeanOption, FixedRateBond,
+        FloatingRateBond, IndexSpec, Instrument, Leg, MarketDep, OisSwap, PricingEngine,
+        PricingResult, ProtectionSide, StructuredNote, SwapSide, Swaption, VanillaSwap,
+        ZeroCouponBond,
     };
     pub use quant_market::{
         compute_numerical_greeks, BucketKernel, BumpSpec, CorrelationId, CorrelationMatrix,
@@ -88,6 +90,11 @@ pub mod prelude {
         MarketGraph, NumericalGreeks, NumericalGreeksConfig, QuoteKey, RiskTargets, RollMode,
         Shift, SpotId, VolSurfaceId,
     };
+    pub use quant_models::heston_analytic::{
+        calibrate_heston_analytic, heston_analytic_price, HestonAnalyticCalibResult,
+        HestonAnalyticParams,
+    };
     pub use quant_models::{Greeks, OptionKind};
+    pub use quant_rates_models::G2pp;
     pub use quant_surfaces::{FlatVol, Sabr, VolSurface};
 }

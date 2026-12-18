@@ -26,6 +26,7 @@ impl PricingEngine<CreditDefaultSwap> for MidpointCdsEngine {
         let disc = ctx.curve(&cds.discount_curve_id)?;
         let hazard = ctx.hazard_curve(&cds.hazard_curve_id)?;
 
+        let freq = cds.premium_frequency.max(1);
         // `cds_pv` returns protection_leg - spread * premium_leg for unit notional.
         let unit_buyer_pv = cds_pv(
             hazard,
@@ -33,13 +34,95 @@ impl PricingEngine<CreditDefaultSwap> for MidpointCdsEngine {
             cds.running_spread,
             tenor,
             cds.recovery_rate,
-            cds.premium_frequency.max(1),
+            freq,
         );
+        // Extract protection leg (s = 0) and unit risky annuity (s = 0 vs s = 1)
+        let unit_prot = cds_pv(hazard, |t| disc.zero_rate(t), 0.0, tenor, cds.recovery_rate, freq);
+        let unit_pv_at_1 = cds_pv(hazard, |t| disc.zero_rate(t), 1.0, tenor, cds.recovery_rate, freq);
+        let unit_annuity = (unit_prot - unit_pv_at_1).max(0.0);
+        let fair_spread = if unit_annuity > 1e-12 {
+            unit_prot / unit_annuity
+        } else {
+            0.0
+        };
         let sign = match cds.side {
             ProtectionSide::Buyer => 1.0,
             ProtectionSide::Seller => -1.0,
         };
-        Ok(PricingResult::from_npv(sign * cds.notional * unit_buyer_pv))
+        Ok(PricingResult::from_npv(sign * cds.notional * unit_buyer_pv)
+            .with_result("fair_spread", fair_spread)
+            .with_result("protection_leg_npv", cds.notional * unit_prot)
+            .with_result(
+                "premium_leg_npv",
+                cds.notional * cds.running_spread * unit_annuity,
+            ))
+    }
+}
+
+/// ISDA 20th-IMM schedule Midpoint CDS engine matching QuantLib's `MidPointCdsEngine`
+/// with `DateGeneration::TwentiethIMM` and midpoint accrual-on-default.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct IsdaCdsEngine;
+
+impl PricingEngine<CreditDefaultSwap> for IsdaCdsEngine {
+    fn price(
+        &self,
+        cds: &CreditDefaultSwap,
+        ctx: &MarketContext,
+    ) -> Result<PricingResult, EngineError> {
+        let val = ctx.valuation_date();
+        if cds.is_expired(val) {
+            return Ok(PricingResult::from_npv(0.0));
+        }
+        let disc = ctx.curve(&cds.discount_curve_id)?;
+        let hazard = ctx.hazard_curve(&cds.hazard_curve_id)?;
+        let periods = pe_conventions::generate_imm_schedule(val, cds.maturity_date, cds.day_count)
+            .map_err(|e| EngineError::InvalidInput(e.to_string()))?;
+
+        let mut unit_prot = 0.0;
+        let mut unit_annuity = 0.0;
+        for p in &periods {
+            if p.payment_date <= val {
+                continue;
+            }
+            let start = p.accrual_start.max(val);
+            let end = p.accrual_end;
+            let days = (end - start).num_days();
+            let mid_date = start + chrono::Duration::days(days / 2);
+
+            let t_s = cds.day_count.year_fraction(val, start);
+            let t_e = cds.day_count.year_fraction(val, end);
+            let t_mid = cds.day_count.year_fraction(val, mid_date);
+            let tau = p.accrual_fraction;
+
+            let q_s = hazard.survival(t_s);
+            let q_e = hazard.survival(t_e);
+            let p_def = (q_s - q_e).max(0.0);
+
+            let df_e = disc.discount_factor(t_e);
+            let df_mid = disc.discount_factor(t_mid);
+
+            unit_prot += (1.0 - cds.recovery_rate) * p_def * df_mid;
+            unit_annuity += tau * q_e * df_e + 0.5 * tau * p_def * df_mid;
+        }
+
+        let fair_spread = if unit_annuity > 1e-12 {
+            unit_prot / unit_annuity
+        } else {
+            0.0
+        };
+        let unit_buyer_pv = unit_prot - cds.running_spread * unit_annuity;
+        let sign = match cds.side {
+            ProtectionSide::Buyer => 1.0,
+            ProtectionSide::Seller => -1.0,
+        };
+        Ok(PricingResult::from_npv(sign * cds.notional * unit_buyer_pv)
+            .with_result("fair_spread", fair_spread)
+            .with_result("protection_leg_npv", cds.notional * unit_prot)
+            .with_result(
+                "premium_leg_npv",
+                cds.notional * cds.running_spread * unit_annuity,
+            ))
     }
 }
 
