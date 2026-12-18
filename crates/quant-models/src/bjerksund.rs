@@ -19,20 +19,7 @@ pub fn bivariate_norm_cdf(a: f64, b: f64, rho: f64) -> f64 {
         return (norm_cdf(a) + norm_cdf(b) - 1.0).max(0.0);
     }
 
-    // 10-point Gauss-Legendre nodes & weights on [0, 1] (symmetric pairs on [-1, 1] mapped to [0, 1])
-    const X: [f64; 10] = [
-        0.04691007703066802,
-        0.23076534494715845,
-        0.50000000000000000,
-        0.7692346550528415,
-        0.9530899229693319,
-        0.019855071751231884,
-        0.10166676129318663,
-        0.2372337950418355,
-        0.4082826787521751,
-        0.5917173212478249,
-    ];
-    // Use standard 10-point Gauss-Legendre on [-1, 1] (5 positive nodes + mirror)
+    // Standard 10-point Gauss-Legendre on [-1, 1] (5 positive nodes + mirror)
     const GL_X: [f64; 5] = [
         0.14887433898163122,
         0.4333953941292472,
@@ -47,7 +34,6 @@ pub fn bivariate_norm_cdf(a: f64, b: f64, rho: f64) -> f64 {
         0.1494513491505806,
         0.06667134430868814,
     ];
-    let _ = X;
 
     let h = -a;
     let k = -b;
@@ -311,9 +297,12 @@ fn bs2002_call(
     let b_0 = strike.max(r / q * strike);
 
     let t1 = 0.5 * (5.0_f64.sqrt() - 1.0) * t;
-    let ht2 = -(b * t + 2.0 * sigma * t.sqrt()) * (strike * strike / ((b_inf - b_0) * b_0));
-    let ht1 = -(b * (t - t1) + 2.0 * sigma * (t - t1).sqrt())
-        * (strike * strike / ((b_inf - b_0) * b_0));
+    // Floor h(T) numerators at sigma*sqrt(dt) for extreme negative-carry / high-beta regimes
+    // (e.g., high-rate, low-vol RUB American puts where b*T + 2*sigma*sqrt(T) <= 0).
+    let h_arg1 = (b * (t - t1) + 2.0 * sigma * (t - t1).sqrt()).max(sigma * (t - t1).sqrt());
+    let h_arg2 = (b * t + 2.0 * sigma * t.sqrt()).max(sigma * t.sqrt()).max(h_arg1);
+    let ht2 = -h_arg2 * (strike * strike / ((b_inf - b_0) * b_0));
+    let ht1 = -h_arg1 * (strike * strike / ((b_inf - b_0) * b_0));
 
     let x2 = b_0 + (b_inf - b_0) * (1.0 - ht2.exp());
     let x1 = b_0 + (b_inf - b_0) * (1.0 - ht1.exp());
