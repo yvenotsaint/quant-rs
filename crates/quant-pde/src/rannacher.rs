@@ -14,22 +14,13 @@ pub fn rannacher_steps(
     bc_lower: f64,
     bc_upper: f64,
 ) -> Result<(), crate::PdeError> {
-    // Save the original dt and compute a smaller dt for initial steps.
-    let _orig_dt = cn.dt;
-
-    // Fully implicit steps: use theta=1.0 by calling step with
-    // adjusted coefficients. We approximate by running half-steps
-    // (each at the CN theta=0.5) which is the standard Rannacher
-    // approach: 2 half-steps at the start.
+    let steps = n_initial_steps.min(cn.n_time);
     let half_dt = cn.dt * 0.5;
-    let saved_dt = cn.dt;
-    cn.dt = half_dt;
-
-    for _ in 0..n_initial_steps {
-        cn.step(bc_lower, bc_upper)?;
-        cn.step(bc_lower, bc_upper)?;
+    for _ in 0..steps {
+        cn.step_implicit(half_dt, bc_lower, bc_upper)?;
+        cn.step_implicit(half_dt, bc_lower, bc_upper)?;
     }
-    cn.dt = saved_dt;
+    cn.n_time -= steps;
     Ok(())
 }
 

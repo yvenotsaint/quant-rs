@@ -10,7 +10,7 @@ use quant_models::{
     bachelier, barrier_full, bjerksund::bjerksund_stensland_2002, black_76, black_scholes,
     norm_cdf, OptionKind,
 };
-use quant_pde::{american::price_american, crank_nicolson::CnScheme};
+use quant_pde::crank_nicolson::CnScheme;
 
 fn extract_option_inputs(
     spot_id: &quant_market::SpotId,
@@ -80,13 +80,31 @@ impl PricingEngine<DigitalOption> for AnalyticBlackScholesEngine {
             opt.day_count,
             ctx,
         )?;
+        if spot <= 0.0 || opt.strike <= 0.0 || sigma < 0.0 || t < 0.0 {
+            return Err(EngineError::Numerical(
+                "digital option requires spot > 0, strike > 0, sigma >= 0, t >= 0".into(),
+            ));
+        }
+        let df = (-r * t).exp();
+        if t == 0.0 || sigma == 0.0 {
+            let fwd = spot * ((r - q) * t).exp();
+            let itm = match opt.kind {
+                OptionKind::Call => fwd > opt.strike,
+                OptionKind::Put => fwd < opt.strike,
+            };
+            return Ok(PricingResult::from_npv(if itm {
+                opt.cash_payout * df
+            } else {
+                0.0
+            }));
+        }
         let sqrt_t = t.sqrt();
         let d2 = ((spot / opt.strike).ln() + (r - q - 0.5 * sigma * sigma) * t) / (sigma * sqrt_t);
         let prob = match opt.kind {
             OptionKind::Call => norm_cdf(d2),
             OptionKind::Put => norm_cdf(-d2),
         };
-        let npv = opt.cash_payout * (-r * t).exp() * prob;
+        let npv = opt.cash_payout * df * prob;
         Ok(PricingResult::from_npv(npv))
     }
 }
@@ -110,13 +128,29 @@ impl PricingEngine<BarrierOption> for AnalyticBlackScholesEngine {
             opt.day_count,
             ctx,
         )?;
+        if t == 0.0 {
+            let knocked = match opt.barrier_kind {
+                BarrierKind::DownIn | BarrierKind::DownOut => spot <= opt.barrier,
+                BarrierKind::UpIn | BarrierKind::UpOut => spot >= opt.barrier,
+            };
+            let active = match opt.barrier_kind {
+                BarrierKind::DownIn | BarrierKind::UpIn => knocked,
+                BarrierKind::DownOut | BarrierKind::UpOut => !knocked,
+            };
+            let intrinsic = match opt.kind {
+                OptionKind::Call => (spot - opt.strike).max(0.0),
+                OptionKind::Put => (opt.strike - spot).max(0.0),
+            };
+            let npv = if active { intrinsic } else { opt.rebate };
+            return Ok(PricingResult::from_npv(npv));
+        }
         let btype = match opt.barrier_kind {
             BarrierKind::DownIn => barrier_full::BarrierType::DownIn,
             BarrierKind::DownOut => barrier_full::BarrierType::DownOut,
             BarrierKind::UpIn => barrier_full::BarrierType::UpIn,
             BarrierKind::UpOut => barrier_full::BarrierType::UpOut,
         };
-        let npv = barrier_full::barrier_price(barrier_full::BarrierOption {
+        let mut npv = barrier_full::barrier_price(barrier_full::BarrierOption {
             kind: opt.kind,
             barrier_type: btype,
             spot,
@@ -127,6 +161,33 @@ impl PricingEngine<BarrierOption> for AnalyticBlackScholesEngine {
             sigma,
             t,
         })?;
+        if opt.rebate.abs() > 0.0 && sigma > 0.0 && spot > 0.0 && opt.barrier > 0.0 {
+            // Reflection-principle barrier hit probability for cash rebate paid at expiry.
+            let is_down = matches!(opt.barrier_kind, BarrierKind::DownIn | BarrierKind::DownOut);
+            let already_hit = if is_down {
+                spot <= opt.barrier
+            } else {
+                spot >= opt.barrier
+            };
+            let hit_prob = if already_hit {
+                1.0
+            } else {
+                let eta = if is_down { 1.0 } else { -1.0 };
+                let vol_sqrt_t = sigma * t.sqrt();
+                let drift = r - q - 0.5 * sigma * sigma;
+                let mu = drift / (sigma * sigma);
+                let ln_sh = (spot / opt.barrier).ln();
+                let d_minus = (ln_sh + drift * t) / vol_sqrt_t;
+                let d_plus = (ln_sh - drift * t) / vol_sqrt_t;
+                let power = (2.0 * mu * (opt.barrier / spot).ln()).clamp(-700.0, 700.0).exp();
+                (norm_cdf(-eta * d_minus) + power * norm_cdf(-eta * d_plus)).clamp(0.0, 1.0)
+            };
+            let rebate_prob = match opt.barrier_kind {
+                BarrierKind::DownOut | BarrierKind::UpOut => hit_prob,
+                BarrierKind::DownIn | BarrierKind::UpIn => 1.0 - hit_prob,
+            };
+            npv += opt.rebate * (-r * t).exp() * rebate_prob;
+        }
         Ok(PricingResult::from_npv(npv))
     }
 }
@@ -230,7 +291,7 @@ impl PricingEngine<EuropeanOption> for Fd1dCrankNicolsonEngine {
         if opt.is_expired(ctx.valuation_date()) {
             return Ok(PricingResult::from_npv(0.0));
         }
-        let (spot, r, _q, sigma, t) = extract_option_inputs(
+        let (spot, r, q, sigma, t) = extract_option_inputs(
             &opt.spot_id,
             &opt.discount_curve_id,
             &opt.dividend_curve_id,
@@ -240,11 +301,19 @@ impl PricingEngine<EuropeanOption> for Fd1dCrankNicolsonEngine {
             opt.day_count,
             ctx,
         )?;
+        if t <= 0.0 {
+            let intrinsic = match opt.kind {
+                OptionKind::Call => (spot - opt.strike).max(0.0),
+                OptionKind::Put => (opt.strike - spot).max(0.0),
+            };
+            return Ok(PricingResult::from_npv(intrinsic));
+        }
         let strike = opt.strike;
         let kind = opt.kind;
-        let mut scheme = CnScheme::new(
+        let mut scheme = CnScheme::new_with_yield(
             strike,
             r,
+            q,
             sigma,
             t,
             self.n_price,
@@ -260,7 +329,10 @@ impl PricingEngine<EuropeanOption> for Fd1dCrankNicolsonEngine {
         for step_idx in 1..=self.n_time {
             let tau = step_idx as f64 * dt;
             let (bc_lo, bc_hi) = match kind {
-                OptionKind::Call => (0.0, s_max - strike * (-r * tau).exp()),
+                OptionKind::Call => (
+                    0.0,
+                    (s_max * (-q * tau).exp() - strike * (-r * tau).exp()).max(0.0),
+                ),
                 OptionKind::Put => (strike * (-r * tau).exp(), 0.0),
             };
             scheme
@@ -288,7 +360,7 @@ impl PricingEngine<AmericanOption> for Fd1dCrankNicolsonEngine {
         if opt.is_expired(ctx.valuation_date()) {
             return Ok(PricingResult::from_npv(0.0));
         }
-        let (spot, r, _q, sigma, t) = extract_option_inputs(
+        let (spot, r, q, sigma, t) = extract_option_inputs(
             &opt.spot_id,
             &opt.discount_curve_id,
             &opt.dividend_curve_id,
@@ -298,15 +370,23 @@ impl PricingEngine<AmericanOption> for Fd1dCrankNicolsonEngine {
             opt.day_count,
             ctx,
         )?;
+        if t <= 0.0 {
+            let intrinsic = match opt.kind {
+                OptionKind::Call => (spot - opt.strike).max(0.0),
+                OptionKind::Put => (opt.strike - spot).max(0.0),
+            };
+            return Ok(PricingResult::from_npv(intrinsic));
+        }
         let kind_str = match opt.kind {
             OptionKind::Call => "call",
             OptionKind::Put => "put",
         };
-        let npv = price_american(
+        let npv = quant_pde::american::price_american_with_yield(
             kind_str,
             spot,
             opt.strike,
             r,
+            q,
             sigma,
             t,
             self.n_price,
@@ -353,6 +433,15 @@ impl PricingEngine<EuropeanOption> for McGbmEngine {
             opt.day_count,
             ctx,
         )?;
+        if t <= 0.0 {
+            let intrinsic = match opt.kind {
+                OptionKind::Call => (spot - opt.strike).max(0.0),
+                OptionKind::Put => (opt.strike - spot).max(0.0),
+            };
+            return Ok(PricingResult::from_npv(intrinsic)
+                .with_result("std_error", 0.0)
+                .with_result("paths", 0.0));
+        }
         let terminal = gbm_terminal_antithetic(
             GbmParams {
                 s0: spot,

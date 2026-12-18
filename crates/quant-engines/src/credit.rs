@@ -8,7 +8,6 @@ use quant_instruments::{
 };
 use quant_market::MarketContext;
 use quant_mc::euler_maruyama::GbmPathParams;
-use quant_mc::multi_asset::correlated_gbm_paths;
 
 /// Midpoint hazard-rate CDS pricing engine wrapping `quant_credit::cds_pv`.
 #[derive(Debug, Clone, Copy, Default)]
@@ -89,6 +88,10 @@ impl PricingEngine<StructuredNote> for PayoffDslMcEngine {
             return Ok(PricingResult::from_npv(0.0));
         }
 
+        let mut future_dates = future_dates;
+        future_dates.sort_unstable();
+        future_dates.dedup();
+
         let obs_times: Vec<f64> = future_dates
             .iter()
             .map(|&d| note.day_count.year_fraction(val_date, d))
@@ -97,7 +100,9 @@ impl PricingEngine<StructuredNote> for PayoffDslMcEngine {
             .iter()
             .map(|&d| (d - val_date).num_days().max(0) as u32)
             .collect();
-        let t_mat = *obs_times.last().unwrap();
+        let Some(&t_mat) = obs_times.last() else {
+            return Ok(PricingResult::from_npv(0.0));
+        };
         let r_mat = disc.zero_rate(t_mat);
 
         let n_steps = obs_times.len().max(1);
@@ -135,8 +140,14 @@ impl PricingEngine<StructuredNote> for PayoffDslMcEngine {
                 .collect()
         };
 
-        let paths = correlated_gbm_paths(&asset_params, &corr, n_steps, self.paths, self.seed)
-            .map_err(|e| EngineError::Numerical(e.to_string()))?;
+        let paths = quant_mc::multi_asset::correlated_gbm_paths_on_grid(
+            &asset_params,
+            &corr,
+            &obs_times,
+            self.paths,
+            self.seed,
+        )
+        .map_err(|e| EngineError::Numerical(e.to_string()))?;
 
         let n_paths = paths.len() as f64;
         let mut sum = 0.0;
@@ -156,7 +167,8 @@ impl PricingEngine<StructuredNote> for PayoffDslMcEngine {
                 .map_err(|e| EngineError::Numerical(e.to_string()))?;
             let mut path_pv = 0.0;
             for cf in cfs {
-                let t_cf = cf.t as f64 / 365.0;
+                let cf_date = val_date + chrono::Duration::days(cf.t as i64);
+                let t_cf = note.day_count.year_fraction(val_date, cf_date);
                 path_pv += cf.amount * disc.discount_factor(t_cf);
             }
             sum += path_pv;

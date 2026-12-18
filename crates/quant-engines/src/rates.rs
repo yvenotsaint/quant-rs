@@ -62,7 +62,14 @@ fn price_leg(
                 let df = disc.discount_date(val_date, *payment_date, dc);
                 npv += notional * rate * accrual_fraction * df;
                 if *accrual_start < val_date && val_date < *accrual_end {
-                    let frac = dc.year_fraction(*accrual_start, val_date);
+                    let freq = ((1.0 / accrual_fraction.max(1e-6)).round() as u32).max(1);
+                    let frac = dc.year_fraction_with_period(
+                        *accrual_start,
+                        val_date,
+                        Some(*accrual_start),
+                        Some(*accrual_end),
+                        Some(freq),
+                    );
                     accrued += notional * rate * frac;
                 }
             }
@@ -90,7 +97,14 @@ fn price_leg(
                 let df = disc.discount_date(val_date, *payment_date, dc);
                 npv += notional * rate * accrual_fraction * df;
                 if *accrual_start < val_date && val_date < *accrual_end {
-                    let frac = dc.year_fraction(*accrual_start, val_date);
+                    let freq = ((1.0 / accrual_fraction.max(1e-6)).round() as u32).max(1);
+                    let frac = dc.year_fraction_with_period(
+                        *accrual_start,
+                        val_date,
+                        Some(*accrual_start),
+                        Some(*accrual_end),
+                        Some(freq),
+                    );
                     accrued += notional * rate * frac;
                 }
             }

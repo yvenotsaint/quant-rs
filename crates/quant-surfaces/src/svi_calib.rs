@@ -100,7 +100,7 @@ pub fn calibrate_svi(input: &SviCalibInput) -> Result<SviCalibResult, SurfaceErr
     let max_iter = 3000;
 
     for _ in 0..max_iter {
-        vertices.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap());
+        vertices.sort_by(|a, b| a.1.total_cmp(&b.1));
 
         let n = vertices.len();
         let worst_idx = n - 1;
@@ -180,7 +180,7 @@ pub fn calibrate_svi(input: &SviCalibInput) -> Result<SviCalibResult, SurfaceErr
 
         let spread = {
             let f_best = vertices[0].1;
-            let f_worst = vertices.last().unwrap().1;
+            let f_worst = vertices[worst_idx].1;
             (f_worst - f_best).abs()
         };
         if spread < 1e-14 {
@@ -188,7 +188,7 @@ pub fn calibrate_svi(input: &SviCalibInput) -> Result<SviCalibResult, SurfaceErr
         }
     }
 
-    vertices.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap());
+    vertices.sort_by(|a, b| a.1.total_cmp(&b.1));
     let best = &vertices[0];
 
     Ok(SviCalibResult {

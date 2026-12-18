@@ -62,7 +62,9 @@ impl HazardCurve {
             integral += self.hazards[i] * (pillar - prev);
             prev = pillar;
         }
-        let last = *self.hazards.last().unwrap();
+        let Some(&last) = self.hazards.last() else {
+            return 1.0;
+        };
         integral += last * (t - prev);
         (-integral).exp()
     }
@@ -78,7 +80,7 @@ pub fn bootstrap_hazard_from_cds(
     recovery: f64,
     premium_frequency: usize,
 ) -> Result<HazardCurve, CreditError> {
-    if quotes.is_empty() {
+    if quotes.is_empty() || premium_frequency == 0 {
         return Err(CreditError::Empty);
     }
     let mut tenors: Vec<f64> = Vec::with_capacity(quotes.len());
@@ -97,7 +99,9 @@ pub fn bootstrap_hazard_from_cds(
             };
             cds_par_residual(&curve, &discount, s, t, recovery, dt)
         };
-        let lambda = bisect(f, 1e-8, 5.0, 1e-10, 200).ok_or(CreditError::BootstrapFailed(t))?;
+        let lambda = bisect(&f, 1e-8, 5.0, 1e-10, 200)
+            .or_else(|| bisect(&f, 1e-8, 50.0, 1e-10, 250))
+            .ok_or(CreditError::BootstrapFailed(t))?;
         tenors.push(t);
         hazards.push(lambda);
     }
@@ -145,6 +149,9 @@ pub fn cds_pv(
     recovery: f64,
     premium_frequency: usize,
 ) -> f64 {
+    if tenor <= 0.0 || premium_frequency == 0 {
+        return 0.0;
+    }
     let dt = 1.0 / premium_frequency as f64;
     let protection = protection_leg_pv(curve, &discount, tenor, recovery, dt);
     let premium = premium_leg_pv(curve, &discount, tenor, dt);
@@ -158,7 +165,10 @@ fn protection_leg_pv<F: Fn(f64) -> f64>(
     recovery: f64,
     dt: f64,
 ) -> f64 {
-    let n = (tenor / dt).ceil() as usize;
+    if tenor <= 0.0 || dt <= 0.0 {
+        return 0.0;
+    }
+    let n = ((tenor / dt).ceil() as usize).max(1);
     let step = tenor / n as f64;
     let mut pv = 0.0;
     let mut t = step * 0.5;
@@ -318,7 +328,7 @@ pub fn nth_to_default_mc(
         let idio: Vec<f64> = names.iter().map(|_| normal.sample(&mut rng)).collect();
         let curves: Vec<HazardCurve> = names.iter().map(|(c, _)| c.clone()).collect();
         let mut times = gaussian_copula_default_times(&curves, rho, m, &idio, maturity * 5.0);
-        times.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        times.sort_by(|a, b| a.total_cmp(b));
         let (tau_n, notional_n) = if n_th <= times.len() {
             (times[n_th - 1], names[n_th - 1].1)
         } else {

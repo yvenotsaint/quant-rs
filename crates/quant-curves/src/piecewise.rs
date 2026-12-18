@@ -113,6 +113,20 @@ impl PiecewiseYieldCurve {
                 discount_factors.len()
             )));
         }
+        let mut prev_t = 0.0;
+        for (&t, &df) in tenors.iter().zip(discount_factors.iter()) {
+            if !t.is_finite() || t <= prev_t {
+                return Err(CurveError::PillarMismatch(format!(
+                    "tenors must be strictly ascending and positive (got {t} after {prev_t})"
+                )));
+            }
+            if !df.is_finite() || df <= 0.0 {
+                return Err(CurveError::PillarMismatch(format!(
+                    "discount factor at {t}y must be positive and finite (got {df})"
+                )));
+            }
+            prev_t = t;
+        }
         Ok(Self {
             reference_date,
             day_count,
@@ -133,17 +147,24 @@ impl PiecewiseYieldCurve {
         let mut sorted: Vec<RateHelper> = helpers.to_vec();
         sorted.sort_by(|a, b| a.maturity().total_cmp(&b.maturity()));
 
-        let mut tenors = Vec::with_capacity(sorted.len());
-        let mut dfs = Vec::with_capacity(sorted.len());
+        let mut tenors: Vec<f64> = Vec::with_capacity(sorted.len());
+        let mut dfs: Vec<f64> = Vec::with_capacity(sorted.len());
 
         for helper in sorted {
             let t = helper.maturity();
-            if t <= 0.0 {
+            if !t.is_finite() || t <= 0.0 {
                 return Err(CurveError::PillarMismatch(format!(
                     "non-positive helper maturity {t}"
                 )));
             }
-            // Solve for DF(t) in (1e-6, 2.0) via bisection so helper.residual == 0.
+            if let Some(&prev_t) = tenors.last() {
+                if (t - prev_t).abs() < 1e-12 {
+                    return Err(CurveError::PillarMismatch(format!(
+                        "duplicate helper maturity {t}y"
+                    )));
+                }
+            }
+            // Solve for DF(t) via bisection with an adaptive bracket for extreme rates.
             let f = |df_t: f64| -> f64 {
                 let mut ts = tenors.clone();
                 let mut ds = dfs.clone();
@@ -158,11 +179,13 @@ impl PiecewiseYieldCurve {
                 helper.residual(&trial)
             };
 
-            let df_t = bisect(f, 1e-6, 2.0, 1e-13, 200).map_err(|e| {
-                CurveError::PillarMismatch(format!(
-                    "bootstrap failed at maturity {t}y: {e}"
-                ))
-            })?;
+            let df_t = bisect(&f, 1e-6, 2.0, 1e-13, 200)
+                .or_else(|_| bisect(&f, 1e-12, 10.0, 1e-13, 250))
+                .map_err(|e| {
+                    CurveError::PillarMismatch(format!(
+                        "bootstrap failed at maturity {t}y: {e}"
+                    ))
+                })?;
             tenors.push(t);
             dfs.push(df_t);
         }

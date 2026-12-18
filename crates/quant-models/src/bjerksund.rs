@@ -62,17 +62,64 @@ fn intrinsic(kind: OptionKind, spot: f64, strike: f64) -> f64 {
 /// them) and produced a multi-order-of-magnitude error at the one call
 /// site where they differ (`phi(spot, t1, beta, strike, i1, ...)`,
 /// h=strike != i_=i1).
-fn phi(s: f64, t_: f64, gamma: f64, h: f64, i_: f64, r_: f64, b: f64, sigma_: f64) -> f64 {
+/// Evaluates `exp(log_a) * norm_cdf(d)` without intermediate overflow (`inf * 0 = NaN`)
+/// or premature underflow when `d` is deeply negative and `log_a` is large.
+fn exp_times_norm_cdf(log_a: f64, d: f64) -> f64 {
+    if d < -30.0 {
+        let z = -d;
+        let inv_z2 = 1.0 / (z * z);
+        let series = 1.0
+            - inv_z2 * (1.0 - inv_z2 * (3.0 - inv_z2 * (15.0 - inv_z2 * (105.0 - inv_z2 * 945.0))));
+        let exponent = log_a - 0.5 * d * d;
+        if exponent < -745.0 {
+            return 0.0;
+        }
+        exponent.exp() * series / ((2.0 * std::f64::consts::PI).sqrt() * z)
+    } else {
+        let n = norm_cdf(d);
+        if n == 0.0 || log_a > 700.0 {
+            0.0
+        } else {
+            log_a.exp() * n
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn phi_scaled(
+    s: f64,
+    t_: f64,
+    gamma: f64,
+    h: f64,
+    i_: f64,
+    r_: f64,
+    b: f64,
+    sigma_: f64,
+    scale: f64,
+    gamma_scale: f64,
+) -> f64 {
     let sigma2 = sigma_ * sigma_;
+    let vol_sqrt_t = sigma_ * t_.sqrt();
     let lambda_val = (-r_ + b * gamma + 0.5 * gamma * (gamma - 1.0) * sigma2) * t_;
-    let e_lambda = lambda_val.exp();
-    let d = -((s / h).ln() + (b + (gamma - 0.5) * sigma2) * t_) / (sigma_ * t_.sqrt());
+    let d1 = -((s / h).ln() + (b + (gamma - 0.5) * sigma2) * t_) / vol_sqrt_t;
     let kappa = 2.0 * b / sigma2 + (2.0 * gamma - 1.0);
+    let ln_i_over_s = (i_ / s).ln();
+    let d2 = d1 - 2.0 * ln_i_over_s / vol_sqrt_t;
 
-    let term1 = norm_cdf(d);
-    let term2 = (i_ / s).powf(kappa) * norm_cdf(d - 2.0 * (i_ / s).ln() / (sigma_ * t_.sqrt()));
+    let log_base = if (gamma - gamma_scale).abs() == 0.0 {
+        lambda_val + gamma * (s / i_).ln()
+    } else {
+        lambda_val + gamma * s.ln() - gamma_scale * i_.ln()
+    };
 
-    e_lambda * s.powf(gamma) * (term1 - term2)
+    let term1 = exp_times_norm_cdf(log_base, d1);
+    let term2 = exp_times_norm_cdf(log_base + kappa * ln_i_over_s, d2);
+    scale * (term1 - term2)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn phi(s: f64, t_: f64, gamma: f64, h: f64, i_: f64, r_: f64, b: f64, sigma_: f64) -> f64 {
+    phi_scaled(s, t_, gamma, h, i_, r_, b, sigma_, 1.0, 0.0)
 }
 
 fn bs2002_call(

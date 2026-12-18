@@ -8,6 +8,7 @@ pub struct CnScheme {
     pub dx: f64,
     pub dt: f64,
     pub rate: f64,
+    pub dividend_yield: f64,
     pub vol: f64,
     pub n_price: usize,
     pub n_time: usize,
@@ -15,10 +16,7 @@ pub struct CnScheme {
 }
 
 impl CnScheme {
-    /// Build a new CN scheme for BS PDE.
-    ///
-    /// `payoff_fn`: terminal payoff at each grid point.
-    /// `bc_lower`, `bc_upper`: Dirichlet boundary values.
+    /// Build a new CN scheme for BS PDE with zero dividend yield (`q = 0.0`).
     pub fn new(
         strike: f64,
         rate: f64,
@@ -29,9 +27,25 @@ impl CnScheme {
         s_max_mult: f64,
         payoff_fn: impl Fn(f64) -> f64,
     ) -> Self {
+        Self::new_with_yield(strike, rate, 0.0, vol, expiry, n_price, n_time, s_max_mult, payoff_fn)
+    }
+
+    /// Build a new CN scheme for BS PDE with continuous dividend yield `q`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_with_yield(
+        strike: f64,
+        rate: f64,
+        dividend_yield: f64,
+        vol: f64,
+        expiry: f64,
+        n_price: usize,
+        n_time: usize,
+        s_max_mult: f64,
+        payoff_fn: impl Fn(f64) -> f64,
+    ) -> Self {
         let s_max = s_max_mult * strike;
-        let dx = s_max / n_price as f64;
-        let dt = expiry / n_time as f64;
+        let dx = if n_price > 0 { s_max / n_price as f64 } else { 0.0 };
+        let dt = if n_time > 0 { expiry / n_time as f64 } else { 0.0 };
         let mut v = vec![0.0; n_price + 1];
         for i in 0..=n_price {
             let s = i as f64 * dx;
@@ -42,6 +56,7 @@ impl CnScheme {
             dx,
             dt,
             rate,
+            dividend_yield,
             vol,
             n_price,
             n_time,
@@ -49,13 +64,24 @@ impl CnScheme {
         }
     }
 
-    /// Step backwards one time step.
-    pub fn step(&mut self, bc_lower: f64, bc_upper: f64) -> Result<(), PdeError> {
+    /// Step backwards one time step with configurable implicit weight `theta`
+    /// (`theta = 0.5` for Crank-Nicolson, `theta = 1.0` for fully-implicit Euler).
+    pub fn step_theta(
+        &mut self,
+        theta: f64,
+        dt: f64,
+        bc_lower: f64,
+        bc_upper: f64,
+    ) -> Result<(), PdeError> {
         let m = self.n_price;
+        if m < 3 || self.dx <= 0.0 || !dt.is_finite() || dt <= 0.0 {
+            return Err(PdeError::TooSmall);
+        }
         let sigma2 = self.vol * self.vol;
         let dx = self.dx;
-        let dt = self.dt;
         let r = self.rate;
+        let drift = r - self.dividend_yield;
+        let one_minus_theta = 1.0 - theta;
 
         let n_inner = m - 1;
         let mut a = vec![0.0; n_inner];
@@ -66,13 +92,17 @@ impl CnScheme {
         for i in 1..m {
             let s = i as f64 * dx;
             let alpha = 0.5 * sigma2 * s * s / (dx * dx);
-            let beta = 0.5 * r * s / dx;
-            let ai = 0.5 * dt * (-alpha + beta);
-            let bi = 1.0 + dt * (alpha + 0.5 * r);
-            let ci = -0.5 * dt * (alpha + beta);
-            let ai_rhs = -0.5 * dt * (-alpha + beta);
-            let bi_rhs = 1.0 - dt * (alpha + 0.5 * r);
-            let ci_rhs = 0.5 * dt * (alpha + beta);
+            let beta = 0.5 * drift * s / dx;
+
+            // Spatial operator L[V]_i = (alpha - beta)*V_{i-1} - (2*alpha + r)*V_i + (alpha + beta)*V_{i+1}
+            // (I - theta*dt*L) V^{n+1} = (I + (1-theta)*dt*L) V^n
+            let ai = -theta * dt * (alpha - beta);
+            let bi = 1.0 + theta * dt * (2.0 * alpha + r);
+            let ci = -theta * dt * (alpha + beta);
+
+            let ai_rhs = one_minus_theta * dt * (alpha - beta);
+            let bi_rhs = 1.0 - one_minus_theta * dt * (2.0 * alpha + r);
+            let ci_rhs = one_minus_theta * dt * (alpha + beta);
 
             let idx = i - 1;
             a[idx] = ai;
@@ -95,6 +125,16 @@ impl CnScheme {
         self.v[0] = bc_lower;
         self.v[m] = bc_upper;
         Ok(())
+    }
+
+    /// Step backwards one Crank-Nicolson (`theta = 0.5`) time step.
+    pub fn step(&mut self, bc_lower: f64, bc_upper: f64) -> Result<(), PdeError> {
+        self.step_theta(0.5, self.dt, bc_lower, bc_upper)
+    }
+
+    /// Step backwards one fully-implicit Euler (`theta = 1.0`) time step (used by Rannacher smoothing).
+    pub fn step_implicit(&mut self, dt: f64, bc_lower: f64, bc_upper: f64) -> Result<(), PdeError> {
+        self.step_theta(1.0, dt, bc_lower, bc_upper)
     }
 
     /// Run the full backward solve.

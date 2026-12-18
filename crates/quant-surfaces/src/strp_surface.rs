@@ -257,8 +257,10 @@ fn interp_linear(points: &[(f64, f64)], t: f64) -> f64 {
     if t <= points[0].0 {
         return points[0].1;
     }
-    if t >= points.last().unwrap().0 {
-        return points.last().unwrap().1;
+    if let Some(&(last_t, last_v)) = points.last() {
+        if t >= last_t {
+            return last_v;
+        }
     }
     let i = points.partition_point(|(x, _)| *x < t) - 1;
     let (t0, v0) = points[i];

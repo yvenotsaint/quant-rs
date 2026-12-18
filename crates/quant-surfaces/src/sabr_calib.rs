@@ -80,7 +80,7 @@ pub fn calibrate_sabr(input: &SabrCalibInput) -> Result<SabrCalibResult, Surface
     let max_iter = 2000;
 
     for _ in 0..max_iter {
-        vertices.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap());
+        vertices.sort_by(|a, b| a.1.total_cmp(&b.1));
 
         let best_alpha = vertices[0].0.alpha;
         let best_rho = vertices[0].0.rho;
@@ -150,7 +150,7 @@ pub fn calibrate_sabr(input: &SabrCalibInput) -> Result<SabrCalibResult, Surface
 
         let spread = {
             let f_best = vertices[0].1;
-            let f_worst = vertices.last().unwrap().1;
+            let f_worst = vertices[worst_idx].1;
             (f_worst - f_best).abs()
         };
         if spread < 1e-14 {
@@ -158,7 +158,7 @@ pub fn calibrate_sabr(input: &SabrCalibInput) -> Result<SabrCalibResult, Surface
         }
     }
 
-    vertices.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap());
+    vertices.sort_by(|a, b| a.1.total_cmp(&b.1));
     let best = &vertices[0];
 
     let max_err = input

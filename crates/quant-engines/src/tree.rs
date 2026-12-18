@@ -139,6 +139,13 @@ impl PricingEngine<EuropeanOption> for BinomialTreeEngine {
         }
         let t = opt.day_count.year_fraction(ctx.valuation_date(), opt.expiry);
         let spot = ctx.spot(&opt.spot_id)?;
+        if t <= 0.0 {
+            let intrinsic = match opt.kind {
+                OptionKind::Call => (spot - opt.strike).max(0.0),
+                OptionKind::Put => (opt.strike - spot).max(0.0),
+            };
+            return Ok(PricingResult::from_npv(intrinsic));
+        }
         let r = ctx.curve(&opt.discount_curve_id)?.zero_rate(t);
         let q = match &opt.dividend_curve_id {
             Some(id) => ctx.curve(id)?.zero_rate(t),
@@ -161,6 +168,13 @@ impl PricingEngine<AmericanOption> for BinomialTreeEngine {
         }
         let t = opt.day_count.year_fraction(ctx.valuation_date(), opt.expiry);
         let spot = ctx.spot(&opt.spot_id)?;
+        if t <= 0.0 {
+            let intrinsic = match opt.kind {
+                OptionKind::Call => (spot - opt.strike).max(0.0),
+                OptionKind::Put => (opt.strike - spot).max(0.0),
+            };
+            return Ok(PricingResult::from_npv(intrinsic));
+        }
         let r = ctx.curve(&opt.discount_curve_id)?.zero_rate(t);
         let q = match &opt.dividend_curve_id {
             Some(id) => ctx.curve(id)?.zero_rate(t),

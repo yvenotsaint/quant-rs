@@ -90,7 +90,7 @@ pub fn calibrate_base_correlations(
         });
     }
 
-    results.sort_by(|a, b| a.detachment.partial_cmp(&b.detachment).unwrap());
+    results.sort_by(|a, b| a.detachment.total_cmp(&b.detachment));
     results
 }
 
@@ -208,23 +208,29 @@ pub fn price_mezzanine_with_bc(
 
 /// Linearly interpolate the base correlation curve at a given detachment.
 fn interpolate_bc(curve: &[BaseCorrelationPoint], detachment: f64) -> f64 {
-    if curve.is_empty() {
+    let Some(first) = curve.first() else {
         return 0.5;
+    };
+    let Some(last) = curve.last() else {
+        return 0.5;
+    };
+    if detachment <= first.detachment {
+        return first.base_correlation;
     }
-    if detachment <= curve[0].detachment {
-        return curve[0].base_correlation;
-    }
-    if detachment >= curve.last().unwrap().detachment {
-        return curve.last().unwrap().base_correlation;
+    if detachment >= last.detachment {
+        return last.base_correlation;
     }
     for i in 0..curve.len() - 1 {
         if detachment >= curve[i].detachment && detachment <= curve[i + 1].detachment {
-            let t = (detachment - curve[i].detachment)
-                / (curve[i + 1].detachment - curve[i].detachment);
+            let denom = curve[i + 1].detachment - curve[i].detachment;
+            if denom.abs() < 1e-14 {
+                return curve[i].base_correlation;
+            }
+            let t = (detachment - curve[i].detachment) / denom;
             return curve[i].base_correlation * (1.0 - t) + curve[i + 1].base_correlation * t;
         }
     }
-    curve.last().unwrap().base_correlation
+    last.base_correlation
 }
 
 #[cfg(test)]

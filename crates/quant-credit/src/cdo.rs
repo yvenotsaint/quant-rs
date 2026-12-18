@@ -113,7 +113,7 @@ fn compute_tranche_loss_schedule(
         .filter(|(_, t)| t.is_finite() && **t <= max_t)
         .map(|(i, &t)| (t, i))
         .collect();
-    events.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap());
+    events.sort_by(|a, b| a.0.total_cmp(&b.0));
 
     let mut cum_loss = 0.0;
     let mut schedule = vec![(0.0, 0.0)];

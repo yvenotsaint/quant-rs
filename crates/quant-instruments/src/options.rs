@@ -23,7 +23,7 @@ pub struct EuropeanOption {
 
 impl Instrument for EuropeanOption {
     fn is_expired(&self, valuation_date: NaiveDate) -> bool {
-        valuation_date >= self.expiry
+        valuation_date > self.expiry
     }
 
     fn market_dependencies(&self) -> Vec<MarketDep> {
@@ -54,7 +54,7 @@ pub struct AmericanOption {
 
 impl Instrument for AmericanOption {
     fn is_expired(&self, valuation_date: NaiveDate) -> bool {
-        valuation_date >= self.expiry
+        valuation_date > self.expiry
     }
 
     fn market_dependencies(&self) -> Vec<MarketDep> {
@@ -97,7 +97,7 @@ pub struct BarrierOption {
 
 impl Instrument for BarrierOption {
     fn is_expired(&self, valuation_date: NaiveDate) -> bool {
-        valuation_date >= self.expiry
+        valuation_date > self.expiry
     }
 
     fn market_dependencies(&self) -> Vec<MarketDep> {
@@ -129,7 +129,7 @@ pub struct DigitalOption {
 
 impl Instrument for DigitalOption {
     fn is_expired(&self, valuation_date: NaiveDate) -> bool {
-        valuation_date >= self.expiry
+        valuation_date > self.expiry
     }
 
     fn market_dependencies(&self) -> Vec<MarketDep> {

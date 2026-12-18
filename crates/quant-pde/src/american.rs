@@ -3,7 +3,8 @@
 use crate::psor::psor_solve;
 use crate::PdeError;
 
-/// Price an American option using Crank-Nicolson + PSOR.
+/// Price an American option using Crank-Nicolson + PSOR (`q = 0.0`).
+#[allow(clippy::too_many_arguments)]
 pub fn price_american(
     kind: &str,
     spot: f64,
@@ -15,10 +16,34 @@ pub fn price_american(
     n_time: usize,
     s_max_mult: f64,
 ) -> Result<f64, PdeError> {
+    price_american_with_yield(kind, spot, strike, rate, 0.0, vol, expiry, n_price, n_time, s_max_mult)
+}
+
+/// Price an American option with continuous dividend yield `q` using Crank-Nicolson + PSOR.
+#[allow(clippy::too_many_arguments)]
+pub fn price_american_with_yield(
+    kind: &str,
+    spot: f64,
+    strike: f64,
+    rate: f64,
+    dividend_yield: f64,
+    vol: f64,
+    expiry: f64,
+    n_price: usize,
+    n_time: usize,
+    s_max_mult: f64,
+) -> Result<f64, PdeError> {
+    if n_price < 3 || n_time == 0 {
+        return Err(PdeError::TooSmall);
+    }
+    if !spot.is_finite() || spot <= 0.0 || !strike.is_finite() || strike <= 0.0 || expiry <= 0.0 {
+        return Err(PdeError::InvalidParam("spot, strike, expiry must be positive".into()));
+    }
     let s_max = s_max_mult * strike;
     let dx = s_max / n_price as f64;
     let dt = expiry / n_time as f64;
     let sigma2 = vol * vol;
+    let drift = rate - dividend_yield;
 
     let payoff_fn = |s: f64| -> f64 {
         match kind {
@@ -53,7 +78,7 @@ pub fn price_american(
         for i in 1..n_price {
             let s = i as f64 * dx;
             let alpha = 0.5 * sigma2 * s * s / (dx * dx);
-            let beta = 0.5 * rate * s / dx;
+            let beta = 0.5 * drift * s / dx;
 
             let bi = 1.0 + dt * (alpha + 0.5 * rate);
             let idx = i - 1;

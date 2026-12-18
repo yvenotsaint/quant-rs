@@ -184,15 +184,21 @@ fn bs_option_price(
     if spot <= 0.0 || strike <= 0.0 {
         return Err(ModelError::BadInput);
     }
-    let var = sigma * sigma * t;
-    if var < 0.0 {
+    if sigma < 0.0 || t < 0.0 {
         return Err(ModelError::BadVariance);
+    }
+    let df_r = (-r * t).exp();
+    let df_q = (-q * t).exp();
+    if t == 0.0 || sigma == 0.0 {
+        let price = match kind {
+            OptionKind::Call => (spot * df_q - strike * df_r).max(0.0),
+            OptionKind::Put => (strike * df_r - spot * df_q).max(0.0),
+        };
+        return Ok(price);
     }
     let sqrt_t = t.sqrt();
     let d1 = ((spot / strike).ln() + (r - q + 0.5 * sigma * sigma) * t) / (sigma * sqrt_t);
     let d2 = d1 - sigma * sqrt_t;
-    let df_r = (-r * t).exp();
-    let df_q = (-q * t).exp();
     let price = match kind {
         OptionKind::Call => spot * df_q * norm_cdf(d1) - strike * df_r * norm_cdf(d2),
         OptionKind::Put => strike * df_r * norm_cdf(-d2) - spot * df_q * norm_cdf(-d1),
@@ -213,15 +219,37 @@ pub fn black_scholes(
     if spot <= 0.0 || strike <= 0.0 {
         return Err(ModelError::BadInput);
     }
-    let var = sigma * sigma * t;
-    if var < 0.0 {
+    if sigma < 0.0 || t < 0.0 {
         return Err(ModelError::BadVariance);
+    }
+    let df_r = (-r * t).exp();
+    let df_q = (-q * t).exp();
+    if t == 0.0 || sigma == 0.0 {
+        let fwd_diff = spot * df_q - strike * df_r;
+        let (price, delta) = match kind {
+            OptionKind::Call => (
+                fwd_diff.max(0.0),
+                if fwd_diff > 0.0 { df_q } else { 0.0 },
+            ),
+            OptionKind::Put => (
+                (-fwd_diff).max(0.0),
+                if fwd_diff < 0.0 { -df_q } else { 0.0 },
+            ),
+        };
+        return Ok(Greeks {
+            price,
+            delta,
+            gamma: 0.0,
+            vega: 0.0,
+            theta: 0.0,
+            rho: 0.0,
+            epsilon_q: 0.0,
+            epsilon_discrete: 0.0,
+        });
     }
     let sqrt_t = t.sqrt();
     let d1 = ((spot / strike).ln() + (r - q + 0.5 * sigma * sigma) * t) / (sigma * sqrt_t);
     let d2 = d1 - sigma * sqrt_t;
-    let df_r = (-r * t).exp();
-    let df_q = (-q * t).exp();
 
     let (price, delta, rho) = match kind {
         OptionKind::Call => {
@@ -289,10 +317,33 @@ pub fn bachelier(
     sigma: f64,
     t: f64,
 ) -> Result<Greeks, ModelError> {
-    if t <= 0.0 {
-        return Err(ModelError::BadInput);
+    if t < 0.0 || sigma < 0.0 {
+        return Err(ModelError::BadVariance);
     }
     let df = (-r * t).exp();
+    if t == 0.0 || sigma == 0.0 {
+        let diff = forward - strike;
+        let (price, delta) = match kind {
+            OptionKind::Call => (
+                df * diff.max(0.0),
+                if diff > 0.0 { df } else { 0.0 },
+            ),
+            OptionKind::Put => (
+                df * (-diff).max(0.0),
+                if diff < 0.0 { -df } else { 0.0 },
+            ),
+        };
+        return Ok(Greeks {
+            price,
+            delta,
+            gamma: 0.0,
+            vega: 0.0,
+            theta: r * price,
+            rho: -t * price,
+            epsilon_q: 0.0,
+            epsilon_discrete: 0.0,
+        });
+    }
     let sqrt_t = t.sqrt();
     let d = (forward - strike) / (sigma * sqrt_t);
     let (price, delta) = match kind {
@@ -307,12 +358,13 @@ pub fn bachelier(
     };
     let gamma = df * norm_pdf(d) / (sigma * sqrt_t);
     let vega = df * sqrt_t * norm_pdf(d);
+    let theta = r * price - df * sigma * norm_pdf(d) / (2.0 * sqrt_t);
     Ok(Greeks {
         price,
         delta,
         gamma,
         vega,
-        theta: 0.0,
+        theta,
         rho: -t * price,
         epsilon_q: 0.0,
         epsilon_discrete: 0.0,
@@ -339,10 +391,33 @@ pub fn black_76(
     if sigma < 0.0 || t < 0.0 {
         return Err(ModelError::BadVariance);
     }
+    let df = (-r * t).exp();
+    if t == 0.0 || sigma == 0.0 {
+        let diff = forward - strike;
+        let (price, delta) = match kind {
+            OptionKind::Call => (
+                df * diff.max(0.0),
+                if diff > 0.0 { df } else { 0.0 },
+            ),
+            OptionKind::Put => (
+                df * (-diff).max(0.0),
+                if diff < 0.0 { -df } else { 0.0 },
+            ),
+        };
+        return Ok(Greeks {
+            price,
+            delta,
+            gamma: 0.0,
+            vega: 0.0,
+            theta: r * price,
+            rho: -t * price,
+            epsilon_q: 0.0,
+            epsilon_discrete: 0.0,
+        });
+    }
     let sqrt_t = t.sqrt();
     let d1 = ((forward / strike).ln() + 0.5 * sigma * sigma * t) / (sigma * sqrt_t);
     let d2 = d1 - sigma * sqrt_t;
-    let df = (-r * t).exp();
     let (price, delta) = match kind {
         OptionKind::Call => (
             df * (forward * norm_cdf(d1) - strike * norm_cdf(d2)),
@@ -355,16 +430,7 @@ pub fn black_76(
     };
     let gamma = df * norm_pdf(d1) / (forward * sigma * sqrt_t);
     let vega = forward * df * norm_pdf(d1) * sqrt_t;
-    let theta = match kind {
-        OptionKind::Call => {
-            -forward * df * norm_pdf(d1) * sigma / (2.0 * sqrt_t)
-                - r * df * (forward * norm_cdf(d1) - strike * norm_cdf(d2))
-        }
-        OptionKind::Put => {
-            -forward * df * norm_pdf(d1) * sigma / (2.0 * sqrt_t)
-                - r * df * (strike * norm_cdf(-d2) - forward * norm_cdf(-d1))
-        }
-    };
+    let theta = -forward * df * norm_pdf(d1) * sigma / (2.0 * sqrt_t) + r * price;
     // Black-76 has no spot ⇒ use −T · price for rho (classic ISDA form).
     let rho = -t * price;
     Ok(Greeks {
@@ -1002,22 +1068,26 @@ pub fn window_barrier_up_out_call_mc(
     if paths.is_empty() || grid.is_empty() {
         return 0.0;
     }
+    let Some(&t_mat) = grid.last() else {
+        return 0.0;
+    };
     let n = paths.len() as f64;
-    let t_mat = *grid.last().unwrap();
     let mut payoff_sum = 0.0;
     for path in paths {
+        let Some(&terminal) = path.last() else {
+            continue;
+        };
         let mut knocked = false;
         for (i, &t) in grid.iter().enumerate() {
             if t < window_start || t > window_end {
                 continue;
             }
-            if path[i] >= barrier {
+            if path.get(i).copied().is_some_and(|s| s >= barrier) {
                 knocked = true;
                 break;
             }
         }
         if !knocked {
-            let terminal = *path.last().unwrap();
             payoff_sum += (terminal - strike).max(0.0);
         }
     }
@@ -1031,11 +1101,16 @@ pub fn asian_call_mc(paths: &[Vec<f64>], grid: &[f64], strike: f64, r: f64) -> f
     if paths.is_empty() || grid.is_empty() {
         return 0.0;
     }
+    let Some(&t_mat) = grid.last() else {
+        return 0.0;
+    };
     let n_paths = paths.len() as f64;
     let n_obs = grid.len() as f64;
-    let t_mat = *grid.last().unwrap();
     let mut payoff_sum = 0.0;
     for path in paths {
+        if path.is_empty() {
+            continue;
+        }
         let avg = path.iter().sum::<f64>() / n_obs;
         payoff_sum += (avg - strike).max(0.0);
     }
@@ -1051,15 +1126,18 @@ pub fn rainbow_max2_call_mc(
     strike: f64,
     r: f64,
 ) -> f64 {
-    if paths_s1.is_empty() || paths_s1.len() != paths_s2.len() {
+    if paths_s1.is_empty() || paths_s1.len() != paths_s2.len() || grid.is_empty() {
         return 0.0;
     }
+    let Some(&t_mat) = grid.last() else {
+        return 0.0;
+    };
     let n = paths_s1.len() as f64;
-    let t_mat = *grid.last().unwrap();
     let mut sum = 0.0;
     for (p1, p2) in paths_s1.iter().zip(paths_s2) {
-        let s1 = *p1.last().unwrap();
-        let s2 = *p2.last().unwrap();
+        let (Some(&s1), Some(&s2)) = (p1.last(), p2.last()) else {
+            continue;
+        };
         sum += (s1.max(s2) - strike).max(0.0);
     }
     (-r * t_mat).exp() * sum / n
