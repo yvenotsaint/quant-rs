@@ -3,7 +3,7 @@
 //! Reference: Bjerksund, P. and Stensland, G. (2002) "Closed Form
 //! Valuation of American Options", NHH Discussion Paper.
 
-use crate::{norm_cdf, ModelError, OptionKind};
+use crate::{black_76_with_margin_style, norm_cdf, Greeks, MarginStyle, ModelError, OptionKind};
 
 /// High-precision bivariate standard normal CDF `M(a, b; rho) = P(X <= a, Y <= b)`
 /// using Genz (2004) / Drezner-Wesolowsky Gauss-Legendre quadrature (~1e-14 accuracy).
@@ -347,6 +347,116 @@ fn bs2002_call(
         + strike * psi(spot, t, 0.0, strike, x2, x1, t1, r, b, sigma);
 
     Ok(price.max(european).max(spot - strike))
+}
+
+/// Price + finite-difference Greeks for an American option (equity / FX / premium futures)
+/// using overflow-safe Bjerksund-Stensland 2002.
+pub fn american_option_greeks(
+    kind: OptionKind,
+    spot: f64,
+    strike: f64,
+    r: f64,
+    q: f64,
+    sigma: f64,
+    t: f64,
+) -> Result<Greeks, ModelError> {
+    let price = bjerksund_stensland_2002(kind, spot, strike, r, q, sigma, t)?;
+    if t <= 0.0 || sigma <= 0.0 {
+        let delta = match kind {
+            OptionKind::Call => {
+                if spot > strike {
+                    1.0
+                } else if spot < strike {
+                    0.0
+                } else {
+                    0.5
+                }
+            }
+            OptionKind::Put => {
+                if spot < strike {
+                    -1.0
+                } else if spot > strike {
+                    0.0
+                } else {
+                    -0.5
+                }
+            }
+        };
+        return Ok(Greeks {
+            price,
+            delta,
+            ..Greeks::default()
+        });
+    }
+
+    let h_s = (spot * 1e-4).max(1e-6);
+    let p_up = bjerksund_stensland_2002(kind, spot + h_s, strike, r, q, sigma, t)?;
+    let p_dn = bjerksund_stensland_2002(kind, (spot - h_s).max(1e-8), strike, r, q, sigma, t)?;
+    let delta = (p_up - p_dn) / (2.0 * h_s);
+    let gamma = ((p_up - 2.0 * price + p_dn) / (h_s * h_s)).max(0.0);
+
+    let h_v = 1e-4;
+    let v_up = bjerksund_stensland_2002(kind, spot, strike, r, q, sigma + h_v, t)?;
+    let v_dn = bjerksund_stensland_2002(kind, spot, strike, r, q, (sigma - h_v).max(1e-6), t)?;
+    let vega = (v_up - v_dn) / (sigma + h_v - (sigma - h_v).max(1e-6));
+
+    let h_t = (1.0 / 3650.0_f64).min(t * 0.25);
+    let p_shorter = bjerksund_stensland_2002(kind, spot, strike, r, q, sigma, (t - h_t).max(0.0))?;
+    let theta = (p_shorter - price) / h_t;
+
+    let h_r = 1e-4;
+    let r_up = bjerksund_stensland_2002(kind, spot, strike, r + h_r, q, sigma, t)?;
+    let r_dn = bjerksund_stensland_2002(kind, spot, strike, r - h_r, q, sigma, t)?;
+    let rho = (r_up - r_dn) / (2.0 * h_r);
+
+    let h_bp = 1e-4;
+    let q_up = bjerksund_stensland_2002(kind, spot, strike, r, q + h_bp, sigma, t)?;
+    let q_dn = bjerksund_stensland_2002(kind, spot, strike, r, q - h_bp, sigma, t)?;
+    let epsilon_q = (q_up - q_dn) / 2.0;
+
+    Ok(Greeks {
+        price,
+        delta,
+        gamma,
+        vega,
+        theta,
+        rho,
+        epsilon_q,
+        epsilon_discrete: 0.0,
+    })
+}
+
+/// Price + Greeks for an American option on a futures contract with explicit `MarginStyle`.
+///
+/// - `MarginStyle::Margined`: Undiscounted Black-76 (`df = 1.0`, `rho = 0.0`, Lieu 1990).
+/// - `MarginStyle::Premium`: Cost of carry `b = 0` (`q = r`) via `american_option_greeks`.
+pub fn american_futures_option(
+    kind: OptionKind,
+    forward: f64,
+    strike: f64,
+    r: f64,
+    sigma: f64,
+    t: f64,
+    margin_style: MarginStyle,
+) -> Result<Greeks, ModelError> {
+    match margin_style {
+        MarginStyle::Margined => {
+            black_76_with_margin_style(kind, forward, strike, r, sigma, t, MarginStyle::Margined)
+        }
+        MarginStyle::Premium => {
+            let mut g = american_option_greeks(kind, forward, strike, r, r, sigma, t)?;
+            if t > 0.0 && sigma > 0.0 {
+                let h_r = 1e-4;
+                let r_up =
+                    bjerksund_stensland_2002(kind, forward, strike, r + h_r, r + h_r, sigma, t)?;
+                let r_dn =
+                    bjerksund_stensland_2002(kind, forward, strike, r - h_r, r - h_r, sigma, t)?;
+                g.rho = (r_up - r_dn) / (2.0 * h_r);
+                g.epsilon_q = 0.0;
+            }
+            Ok(g)
+        }
+    }
 }
 
 fn european_call(

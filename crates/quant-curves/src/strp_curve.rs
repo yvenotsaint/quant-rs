@@ -147,26 +147,74 @@ fn parse_nss(params: &Value) -> Option<NelsonSiegelSvensson> {
 }
 
 fn parse_tenors_rates(params: &Value) -> Option<(Vec<f64>, Vec<f64>)> {
-    let tenors: Vec<f64> = params
-        .get("tenors_years")
-        .or_else(|| params.get("tenors"))
-        .and_then(|v| v.as_array())?
-        .iter()
-        .filter_map(|v| v.as_f64())
-        .collect();
-    let rates: Vec<f64> = params
-        .get("rates")
-        .or_else(|| params.get("zero_rates"))
-        .or_else(|| params.get("hazard_rates"))
-        .and_then(|v| v.as_array())?
-        .iter()
-        .filter_map(|v| v.as_f64())
-        .collect();
-    if tenors.len() == rates.len() && !tenors.is_empty() {
-        Some((tenors, rates))
-    } else {
-        None
+    if let (Some(t_arr), Some(r_arr)) = (
+        params
+            .get("tenors_years")
+            .or_else(|| params.get("tenors"))
+            .and_then(|v| v.as_array()),
+        params
+            .get("rates")
+            .or_else(|| params.get("zero_rates"))
+            .or_else(|| params.get("hazard_rates"))
+            .and_then(|v| v.as_array()),
+    ) {
+        let tenors: Vec<f64> = t_arr.iter().filter_map(|v| v.as_f64()).collect();
+        let rates: Vec<f64> = r_arr.iter().filter_map(|v| v.as_f64()).collect();
+        if tenors.len() == rates.len() && !tenors.is_empty() {
+            return Some((tenors, rates));
+        }
     }
+
+    // Production `curves.curve_snapshot.resolved_params` format:
+    // `{"pillars": [{"tenor_years": 0.25, "zero_rate": 0.14, ...}, ...]}` or `[[t, r], ...]`.
+    if let Some(pillars) = params.get("pillars").and_then(|v| v.as_array()) {
+        let mut pairs: Vec<(f64, f64)> = Vec::with_capacity(pillars.len());
+        for p in pillars {
+            let parsed = if let Some(obj) = p.as_object() {
+                let t = obj
+                    .get("tenor_years")
+                    .or_else(|| obj.get("tenor"))
+                    .and_then(|v| v.as_f64());
+                let r = obj
+                    .get("zero_rate")
+                    .or_else(|| obj.get("rate"))
+                    .or_else(|| obj.get("par_rate"))
+                    .and_then(|v| v.as_f64())
+                    .or_else(|| {
+                        let df = obj.get("discount_factor").and_then(|v| v.as_f64())?;
+                        let ty = t?;
+                        (df > 0.0 && ty > 0.0).then_some(-df.ln() / ty)
+                    });
+                match (t, r) {
+                    (Some(ty), Some(rv)) if ty.is_finite() && ty > 0.0 && rv.is_finite() => {
+                        Some((ty, rv))
+                    }
+                    _ => None,
+                }
+            } else if let Some(arr) = p.as_array() {
+                let t = arr.first().and_then(|v| v.as_f64());
+                let r = arr.get(1).and_then(|v| v.as_f64());
+                match (t, r) {
+                    (Some(ty), Some(rv)) if ty.is_finite() && ty > 0.0 && rv.is_finite() => {
+                        Some((ty, rv))
+                    }
+                    _ => None,
+                }
+            } else {
+                None
+            };
+            if let Some(pair) = parsed {
+                pairs.push(pair);
+            }
+        }
+        if !pairs.is_empty() {
+            pairs.sort_by(|a, b| a.0.total_cmp(&b.0));
+            let (tenors, rates): (Vec<f64>, Vec<f64>) = pairs.into_iter().unzip();
+            return Some((tenors, rates));
+        }
+    }
+
+    None
 }
 
 #[cfg(test)]
@@ -208,6 +256,25 @@ mod tests {
     /// Rewritten to assert the now-correct behavior: no usable data at
     /// all (unrecognized model_type, no tenor/rate arrays, no NSS betas)
     /// is an error, not an invented number.
+    #[test]
+    fn pillars_object_array_parses_ruonia_ois() {
+        let params = json!({
+            "source": "live_market_refresh",
+            "pillars": [
+                {"tenor_label": "ON", "tenor_years": 0.00274, "zero_rate": 0.1365},
+                {"tenor_label": "1M", "tenor_years": 0.083333, "zero_rate": 0.1391},
+                {"tenor_label": "3M", "tenor_years": 0.25, "zero_rate": 0.1400},
+                {"tenor_label": "1Y", "tenor_years": 1.0, "zero_rate": 0.1450}
+            ]
+        });
+        let c = rate_curve_from_snapshot("PIECEWISE_LOG_LINEAR", &params).unwrap();
+        let r3m = c.zero_rate(0.25);
+        assert!(
+            (r3m - 0.14).abs() < 1e-6,
+            "expected 3M RUONIA_OIS=0.14, got {r3m}"
+        );
+    }
+
     #[test]
     fn unrecognized_model_type_with_no_usable_data_is_an_error() {
         let err = rate_curve_from_snapshot("UNKNOWN", &json!({})).unwrap_err();
