@@ -9,7 +9,9 @@ license.workspace = true
 path = "src/lib.rs"
 
 [dependencies]
+quant-credit = { path = "../quant-credit" }
 quant-curves = { path = "../quant-curves" }
+quant-mc = { path = "../quant-mc" }
 quant-surfaces = { path = "../quant-surfaces" }
 serde = { workspace = true }
 thiserror = { workspace = true }

@@ -10,18 +10,21 @@
 
 pub mod brownian_bridge;
 pub mod cholesky;
-pub mod hazard;
 pub mod control_variate;
 pub mod de;
 pub mod euler_maruyama;
 pub mod forward;
+pub mod hazard;
 pub mod heston;
 pub mod heston_calib;
+pub mod heston_slv;
 pub mod local_vol;
 pub mod multi_asset;
 pub mod sobol;
 
-pub use forward::{AssetGbmParams, DiscreteDividend, compute_forward, correlated_gbm_paths_obs, gbm_drift_at};
+pub use forward::{
+    compute_forward, correlated_gbm_paths_obs, gbm_drift_at, AssetGbmParams, DiscreteDividend,
+};
 pub use hazard::{
     flat_correlation_matrix, invert_survival, nearest_psd, simulate_default_time,
     simulate_ftd_default_times, survival_at, HazardPillars,
