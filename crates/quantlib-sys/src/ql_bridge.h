@@ -183,4 +183,17 @@ double ql_price_double_barrier(
     double lower_barrier, double upper_barrier, double rebate,
     double r, double q, double sigma, int t_days);
 
+double ql_price_bates(
+    int option_type, double spot, double strike, double r, double q,
+    double v0, double kappa, double theta, double sigma_v, double rho,
+    double lambda, double nu, double delta, int t_days);
+
+double ql_price_simple_chooser(
+    double spot, double strike, double r, double q, double sigma,
+    int choose_days, int mat_days);
+
+double ql_price_forward_start(
+    int option_type, double spot, double moneyness, double r, double q, double sigma,
+    int reset_days, int mat_days);
+
 }  // namespace ql_sys

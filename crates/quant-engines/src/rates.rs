@@ -4,9 +4,10 @@
 use chrono::NaiveDate;
 use pe_conventions::DayCountConvention;
 use quant_instruments::{
-    BermudanSwaption, CallableFixedRateBond, CapFloor, CapFloorKind, CashFlow, EngineError,
-    FixedRateBond, FloatingRateBond, ForwardRateAgreement, IndexSpec, Instrument, Leg, OisSwap,
-    PricingEngine, PricingResult, SwapSide, Swaption, VanillaSwap, ZeroCouponBond,
+    BermudanSwaption, CallableFixedRateBond, CapFloor, CapFloorKind, CashFlow, CmsCoupon,
+    ConvertibleFixedRateBond, CrossCurrencySwap, EngineError, FixedRateBond, FloatingRateBond,
+    ForwardRateAgreement, IndexSpec, Instrument, Leg, OisSwap, OvernightIndexFuture, PricingEngine,
+    PricingResult, SwapSide, Swaption, VanillaSwap, ZeroCouponBond, ZeroCouponInflationSwap,
 };
 use quant_market::MarketContext;
 use quant_models::{swaption_bachelier, swaption_black, SwaptionKind};
@@ -801,5 +802,367 @@ impl PricingEngine<CallableFixedRateBond> for TreeCallableFixedRateBondEngine {
             .with_result("accrued_interest", accrued)
             .with_result("straight_bond_npv", straight.npv)
             .with_result("embedded_option_value", embedded))
+    }
+}
+
+
+// ── Wave 7 Rates, Inflation, CMS & Convertible Bond Engines ──────────────────
+
+/// Dual-curve discounting engine for [`CrossCurrencySwap`] (NPV in domestic currency).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct DiscountingXccySwapEngine;
+
+impl PricingEngine<CrossCurrencySwap> for DiscountingXccySwapEngine {
+    fn price(
+        &self,
+        swap: &CrossCurrencySwap,
+        ctx: &MarketContext,
+    ) -> Result<PricingResult, EngineError> {
+        let val_date = ctx.valuation_date();
+        if swap.is_expired(val_date) {
+            return Ok(PricingResult::from_npv(0.0));
+        }
+        let disc_dom = ctx.curve(&swap.domestic_curve_id)?;
+        let disc_for = ctx.curve(&swap.foreign_curve_id)?;
+        let fx = ctx.spot(&swap.fx_spot_id)?;
+
+        let pv_leg = |leg: &Leg, curve: &dyn quant_curves::Curve| -> Result<f64, EngineError> {
+            let mut sum = 0.0;
+            for cf in leg {
+                let pay = cf.payment_date();
+                if pay <= val_date {
+                    continue;
+                }
+                let t = swap.day_count.year_fraction(val_date, pay);
+                let amt = match cf {
+                    CashFlow::FixedCoupon {
+                        notional,
+                        rate,
+                        accrual_fraction,
+                        ..
+                    } => notional * rate * accrual_fraction,
+                    CashFlow::Redemption { amount, .. } => *amount,
+                    CashFlow::FloatingCoupon {
+                        notional,
+                        spread,
+                        accrual_start,
+                        accrual_end,
+                        fixing_date,
+                        accrual_fraction,
+                        index,
+                        ..
+                    } => {
+                        let fwd = resolve_floating_rate(
+                            *fixing_date,
+                            *accrual_start,
+                            *accrual_end,
+                            index,
+                            ctx,
+                        )?;
+                        notional * (fwd + spread) * accrual_fraction
+                    }
+                };
+                sum += amt * curve.discount_factor(t);
+            }
+            Ok(sum)
+        };
+
+        let pv_dom = pv_leg(&swap.receive_leg, disc_dom)?;
+        let pv_for = pv_leg(&swap.pay_leg, disc_for)?;
+        let npv = pv_dom - fx * pv_for;
+        Ok(PricingResult::from_npv(npv)
+            .with_result("receive_leg_dom_npv", pv_dom)
+            .with_result("pay_leg_for_npv", pv_for)
+            .with_result("pay_leg_dom_npv", fx * pv_for))
+    }
+}
+
+/// Discounting engine for [`ZeroCouponInflationSwap`].
+#[derive(Debug, Clone, Copy, Default)]
+pub struct DiscountingInflationSwapEngine;
+
+impl PricingEngine<ZeroCouponInflationSwap> for DiscountingInflationSwapEngine {
+    fn price(
+        &self,
+        swap: &ZeroCouponInflationSwap,
+        ctx: &MarketContext,
+    ) -> Result<PricingResult, EngineError> {
+        let val_date = ctx.valuation_date();
+        if swap.is_expired(val_date) {
+            return Ok(PricingResult::from_npv(0.0));
+        }
+        let t_mat = swap.day_count.year_fraction(val_date, swap.maturity_date);
+        let t_total = swap.day_count.year_fraction(swap.start_date, swap.maturity_date);
+        let df = ctx.curve(&swap.discount_curve_id)?.discount_factor(t_mat);
+        let pi = ctx.curve(&swap.inflation_curve_id)?.zero_rate(t_total);
+
+        let fixed_leg = swap.notional * ((1.0 + swap.fixed_rate).powf(t_total) - 1.0) * df;
+        let infl_leg = swap.notional * ((1.0 + pi).powf(t_total) - 1.0) * df;
+        let npv = if swap.receive_inflation {
+            infl_leg - fixed_leg
+        } else {
+            fixed_leg - infl_leg
+        };
+        Ok(PricingResult::from_npv(npv)
+            .with_result("fair_inflation_rate", pi)
+            .with_result("fixed_leg_npv", fixed_leg)
+            .with_result("inflation_leg_npv", infl_leg))
+    }
+}
+
+/// Hagan (2003) linear-swap-rate convexity-adjusted engine for [`CmsCoupon`].
+#[derive(Debug, Clone, Copy, Default)]
+pub struct HaganCmsEngine;
+
+impl PricingEngine<CmsCoupon> for HaganCmsEngine {
+    fn price(&self, cms: &CmsCoupon, ctx: &MarketContext) -> Result<PricingResult, EngineError> {
+        let val_date = ctx.valuation_date();
+        if cms.is_expired(val_date) {
+            return Ok(PricingResult::from_npv(0.0));
+        }
+        let t_fix = cms.day_count.year_fraction(val_date, cms.fixing_date).max(1e-6);
+        let t_pay = cms.day_count.year_fraction(val_date, cms.payment_date);
+        let disc = ctx.curve(&cms.discount_curve_id)?;
+        let fwd_curve = ctx.curve(&cms.forward_curve_id)?;
+
+        // Compute forward par swap rate over [t_fix, t_fix + swap_tenor_years]
+        let freq = cms.swap_frequency.max(1);
+        let n = (cms.swap_tenor_years * freq as f64).round().max(1.0) as usize;
+        let tau = cms.swap_tenor_years / n as f64;
+        let mut annuity = 0.0;
+        for k in 1..=n {
+            annuity += tau * fwd_curve.discount_factor(t_fix + k as f64 * tau);
+        }
+        let df_start = fwd_curve.discount_factor(t_fix);
+        let df_end = fwd_curve.discount_factor(t_fix + cms.swap_tenor_years);
+        let fwd_swap = (df_start - df_end) / annuity.max(1e-12);
+
+        let sigma = ctx
+            .vol_surface(&cms.vol_surface_id)?
+            .implied_vol(fwd_swap.max(1e-6), t_fix);
+        let conv_adj = quant_models::exotics::cms_convexity_adjustment_hagan(
+            fwd_swap,
+            sigma,
+            t_fix,
+            t_pay,
+            cms.swap_tenor_years,
+            freq,
+        )?;
+        let adj_rate = fwd_swap + conv_adj;
+        let df_pay = disc.discount_factor(t_pay);
+        let npv = cms.notional * cms.accrual_fraction * (cms.gearing * adj_rate + cms.spread) * df_pay;
+        Ok(PricingResult::from_npv(npv)
+            .with_result("forward_swap_rate", fwd_swap)
+            .with_result("convexity_adjustment", conv_adj)
+            .with_result("adjusted_cms_rate", adj_rate))
+    }
+}
+
+/// Hull-White 1F convexity-adjusted engine for [`OvernightIndexFuture`] (`SOFR`/`ESTR`/`RUONIA`).
+#[derive(Debug, Clone, Copy)]
+pub struct ConvexityOvernightFutureEngine {
+    pub mean_reversion: f64,
+    pub sigma: f64,
+}
+
+impl Default for ConvexityOvernightFutureEngine {
+    fn default() -> Self {
+        Self {
+            mean_reversion: 0.03,
+            sigma: 0.01,
+        }
+    }
+}
+
+impl PricingEngine<OvernightIndexFuture> for ConvexityOvernightFutureEngine {
+    fn price(
+        &self,
+        fut: &OvernightIndexFuture,
+        ctx: &MarketContext,
+    ) -> Result<PricingResult, EngineError> {
+        let val_date = ctx.valuation_date();
+        if fut.is_expired(val_date) {
+            return Ok(PricingResult::from_npv(100.0));
+        }
+        let t1 = fut.day_count.year_fraction(val_date, fut.start_date).max(0.0);
+        let t2 = fut.day_count.year_fraction(val_date, fut.end_date);
+        let tau = (t2 - t1).max(1e-8);
+        let curve = ctx.curve(&fut.forward_curve_id)?;
+        let df1 = curve.discount_factor(t1);
+        let df2 = curve.discount_factor(t2);
+        let fwd_simple = (df1 / df2 - 1.0) / tau;
+
+        // Hull-White 1F convexity adjustment (reduces to 0.5 * sigma^2 * t1 * t2 as a -> 0):
+        let a = self.mean_reversion;
+        let convexity = if a.abs() < 1e-6 {
+            0.5 * self.sigma * self.sigma * t1 * t2
+        } else {
+            let b_tau = (1.0 - (-a * tau).exp()) / a;
+            let b_t1 = (1.0 - (-a * t1).exp()) / a;
+            let b_2t1 = (1.0 - (-2.0 * a * t1).exp()) / (2.0 * a);
+            (self.sigma * self.sigma / (2.0 * a * tau))
+                * (b_tau * (b_tau * b_2t1 + 2.0 * b_t1 * b_t1) * a)
+                .max(0.0)
+        };
+        let futures_rate = fwd_simple + convexity;
+        let imm_price = 100.0 * (1.0 - futures_rate);
+        Ok(PricingResult::from_npv(imm_price)
+            .with_result("forward_rate", fwd_simple)
+            .with_result("convexity_adjustment", convexity)
+            .with_result("futures_rate", futures_rate))
+    }
+}
+
+/// Tsiveriotis-Fernandes (1998) equity/debt-split binomial lattice engine for [`ConvertibleFixedRateBond`].
+///
+/// Tracks the equity-like component `E` (discounted at risk-free `r`) separately from the
+/// debt-only component `B` (discounted at risky `r + credit_spread`), applying conversion floors
+/// (`conversion_ratio * S`) and optional issuer call / holder put schedules at each node.
+#[derive(Debug, Clone, Copy)]
+pub struct TsiveriotisFernandesEngine {
+    pub steps: usize,
+}
+
+impl Default for TsiveriotisFernandesEngine {
+    fn default() -> Self {
+        Self { steps: 150 }
+    }
+}
+
+impl PricingEngine<ConvertibleFixedRateBond> for TsiveriotisFernandesEngine {
+    fn price(
+        &self,
+        cb: &ConvertibleFixedRateBond,
+        ctx: &MarketContext,
+    ) -> Result<PricingResult, EngineError> {
+        let val_date = ctx.valuation_date();
+        if cb.is_expired(val_date) {
+            return Ok(PricingResult::from_npv(0.0));
+        }
+        let dc = cb.bond.day_count;
+        let t_mat = dc.year_fraction(val_date, cb.bond.maturity_date);
+        if t_mat <= 0.0 {
+            return Ok(PricingResult::from_npv(0.0));
+        }
+        let spot = ctx.spot(&cb.spot_id)?;
+        let r = ctx.curve(&cb.bond.discount_curve_id)?.zero_rate(t_mat);
+        let q = match &cb.dividend_curve_id {
+            Some(id) => ctx.curve(id)?.zero_rate(t_mat),
+            None => 0.0,
+        };
+        let sigma = ctx
+            .vol_surface(&cb.vol_surface_id)?
+            .implied_vol(cb.bond.face_value / cb.conversion_ratio.max(1e-8), t_mat);
+
+        let n = self.steps.max(20);
+        let dt = t_mat / n as f64;
+        let u = (sigma * dt.sqrt()).exp();
+        let d = 1.0 / u;
+        let p = (((r - q) * dt).exp() - d) / (u - d);
+        let p = p.clamp(0.0, 1.0);
+        let df_rf = (-r * dt).exp();
+        let df_risky = (-(r + cb.credit_spread) * dt).exp();
+
+        // Map coupons and call/put schedule onto lattice steps
+        let mut step_coupon = vec![0.0_f64; n + 1];
+        for cf in &cb.bond.cashflows {
+            let pay = cf.payment_date();
+            if pay <= val_date {
+                continue;
+            }
+            let t = dc.year_fraction(val_date, pay);
+            if let CashFlow::FixedCoupon {
+                notional,
+                rate,
+                accrual_fraction,
+                ..
+            } = cf
+            {
+                let idx = ((t / dt).round() as usize).min(n);
+                step_coupon[idx] += notional * rate * accrual_fraction;
+            }
+        }
+        let mut step_call: Vec<Option<(f64, bool)>> = vec![None; n + 1];
+        for entry in &cb.callability {
+            if entry.date > val_date {
+                let t = dc.year_fraction(val_date, entry.date);
+                if t > 0.0 && t < t_mat {
+                    let idx = ((t / dt).round() as usize).clamp(1, n - 1);
+                    step_call[idx] = Some((entry.clean_price, entry.is_call));
+                }
+            }
+        }
+
+        // Terminal payoff at maturity: max(face + final coupon, conversion_value)
+        let mut v_tot = vec![0.0_f64; n + 1];
+        let mut v_debt = vec![0.0_f64; n + 1];
+        let mut v_eq = vec![0.0_f64; n + 1];
+        for i in 0..=n {
+            let s_t = spot * u.powi(i as i32) * d.powi((n - i) as i32);
+            let conv = cb.conversion_ratio * s_t;
+            let redemp = cb.bond.face_value + step_coupon[n];
+            if conv >= redemp {
+                v_tot[i] = conv;
+                v_eq[i] = conv;
+                v_debt[i] = 0.0;
+            } else {
+                v_tot[i] = redemp;
+                v_eq[i] = 0.0;
+                v_debt[i] = redemp;
+            }
+        }
+
+        // Backward induction with Tsiveriotis-Fernandes split discounting
+        for j in (0..n).rev() {
+            let mut next_tot = vec![0.0_f64; j + 1];
+            let mut next_eq = vec![0.0_f64; j + 1];
+            let mut next_debt = vec![0.0_f64; j + 1];
+            for i in 0..=j {
+                let s_ij = spot * u.powi(i as i32) * d.powi((j - i) as i32);
+                let conv = cb.conversion_ratio * s_ij;
+                let e_cont = df_rf * (p * v_eq[i + 1] + (1.0 - p) * v_eq[i]);
+                let b_cont = df_risky * (p * v_debt[i + 1] + (1.0 - p) * v_debt[i]) + step_coupon[j];
+                let mut tot = e_cont + b_cont;
+                let mut eq = e_cont;
+                let mut debt = b_cont;
+
+                if let Some((strike_px, is_call)) = step_call[j] {
+                    if is_call {
+                        let call_cap = strike_px.max(conv);
+                        if tot > call_cap {
+                            tot = call_cap;
+                            if conv >= strike_px {
+                                eq = conv;
+                                debt = 0.0;
+                            } else {
+                                eq = 0.0;
+                                debt = strike_px;
+                            }
+                        }
+                    } else if tot < strike_px {
+                        tot = strike_px;
+                        eq = 0.0;
+                        debt = strike_px;
+                    }
+                }
+
+                if conv >= tot {
+                    tot = conv;
+                    eq = conv;
+                    debt = 0.0;
+                }
+                next_tot[i] = tot;
+                next_eq[i] = eq;
+                next_debt[i] = debt;
+            }
+            v_tot = next_tot;
+            v_eq = next_eq;
+            v_debt = next_debt;
+        }
+
+        Ok(PricingResult::from_npv(v_tot[0])
+            .with_result("equity_component", v_eq[0])
+            .with_result("debt_component", v_debt[0])
+            .with_result("conversion_value", cb.conversion_ratio * spot))
     }
 }

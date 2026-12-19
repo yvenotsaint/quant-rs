@@ -306,5 +306,45 @@ pub mod ffi {
             sigma: f64,
             t_days: i32,
         ) -> f64;
+
+        #[allow(clippy::too_many_arguments)]
+        fn ql_price_bates(
+            option_type: i32,
+            spot: f64,
+            strike: f64,
+            r: f64,
+            q: f64,
+            v0: f64,
+            kappa: f64,
+            theta: f64,
+            sigma_v: f64,
+            rho: f64,
+            lambda: f64,
+            nu: f64,
+            delta: f64,
+            t_days: i32,
+        ) -> f64;
+
+        fn ql_price_simple_chooser(
+            spot: f64,
+            strike: f64,
+            r: f64,
+            q: f64,
+            sigma: f64,
+            choose_days: i32,
+            mat_days: i32,
+        ) -> f64;
+
+        #[allow(clippy::too_many_arguments)]
+        fn ql_price_forward_start(
+            option_type: i32,
+            spot: f64,
+            moneyness: f64,
+            r: f64,
+            q: f64,
+            sigma: f64,
+            reset_days: i32,
+            mat_days: i32,
+        ) -> f64;
     }
 }

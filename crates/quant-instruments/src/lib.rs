@@ -13,15 +13,19 @@ pub mod rates;
 pub mod traits;
 
 pub use cashflows::{generate_fixed_leg, generate_floating_leg, CashFlow, IndexSpec, Leg};
-pub use credit::{CdsOption, CreditDefaultSwap, ProtectionSide, StructuredNote, SyntheticCdo};
+pub use credit::{
+    CdsOption, CreditDefaultSwap, NthToDefaultBasket, ProtectionSide, StructuredNote, SyntheticCdo,
+};
 pub use options::{
-    AmericanOption, AsianAveragingKind, AsianOption, BarrierKind, BarrierOption, DigitalOption,
-    DoubleBarrierOption, EuropeanOption, InverseOption, LookbackOption, LookbackStrikeKind,
-    QuantoVanillaOption, VarianceSwap,
+    AmericanOption, AsianAveragingKind, AsianOption, BarrierKind, BarrierOption, ChooserOption,
+    DigitalOption, DividendAmericanOption, DoubleBarrierOption, EuropeanOption,
+    ForwardStartOption, InverseBarrierOption, InverseFuture, InverseOption, InversePerpetual,
+    LookbackOption, LookbackStrikeKind, QuantoVanillaOption, SpreadOption, VarianceSwap,
 };
 pub use rates::{
-    BermudanSwaption, CallabilityEntry, CallableFixedRateBond, CapFloor, CapFloorKind,
-    FixedRateBond, FloatingRateBond, ForwardRateAgreement, OisSwap, SwapSide, Swaption,
-    VanillaSwap, ZeroCouponBond,
+    BermudanSwaption, CallabilityEntry, CallableFixedRateBond, CapFloor, CapFloorKind, CmsCoupon,
+    ConvertibleFixedRateBond, CrossCurrencySwap, FixedRateBond, FloatingRateBond,
+    ForwardRateAgreement, OisSwap, OvernightIndexFuture, SwapSide, Swaption, VanillaSwap,
+    ZeroCouponBond, ZeroCouponInflationSwap,
 };
 pub use traits::{EngineError, Instrument, MarketDep, PricingEngine, PricingResult};

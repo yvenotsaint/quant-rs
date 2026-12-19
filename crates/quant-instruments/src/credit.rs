@@ -143,3 +143,36 @@ impl Instrument for CdsOption {
         ]
     }
 }
+
+
+/// Nth-to-Default credit basket swap (e.g. `nth = 1` for First-to-Default basket).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct NthToDefaultBasket {
+    pub side: ProtectionSide,
+    /// Order of default (`1` = first-to-default, `2` = second-to-default, ..., `<= hazard_curve_ids.len()`).
+    pub nth: usize,
+    pub notional: f64,
+    pub running_spread: f64,
+    pub recovery_rate: f64,
+    /// Single-factor Gaussian copula asset correlation `rho in [0, 1)`.
+    pub correlation: f64,
+    pub maturity_date: NaiveDate,
+    pub payment_frequency: usize,
+    pub day_count: DayCountConvention,
+    pub discount_curve_id: CurveId,
+    pub hazard_curve_ids: Vec<HazardCurveId>,
+}
+
+impl Instrument for NthToDefaultBasket {
+    fn is_expired(&self, valuation_date: NaiveDate) -> bool {
+        valuation_date >= self.maturity_date
+    }
+
+    fn market_dependencies(&self) -> Vec<MarketDep> {
+        let mut deps = vec![MarketDep::Curve(self.discount_curve_id.clone())];
+        for h in &self.hazard_curve_ids {
+            deps.push(MarketDep::HazardCurve(h.clone()));
+        }
+        deps
+    }
+}

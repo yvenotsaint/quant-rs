@@ -3,8 +3,8 @@
 use payoff_dsl::PricePath;
 use quant_credit::cds_pv;
 use quant_instruments::{
-    CdsOption, CreditDefaultSwap, EngineError, Instrument, PricingEngine, PricingResult,
-    ProtectionSide, StructuredNote, SyntheticCdo,
+    CashFlow, CdsOption, CreditDefaultSwap, EngineError, FixedRateBond, Instrument,
+    NthToDefaultBasket, PricingEngine, PricingResult, ProtectionSide, StructuredNote, SyntheticCdo,
 };
 use quant_market::MarketContext;
 use quant_mc::euler_maruyama::GbmPathParams;
@@ -392,5 +392,202 @@ impl PricingEngine<CdsOption> for BlackCdsOptionEngine {
             .with_result("forward_spread", fwd_spread)
             .with_result("risky_pv01", rpv01)
             .with_result("front_end_protection", fep))
+    }
+}
+
+
+// ── Wave 7 Credit Engines (`RiskyBondEngine`, `GaussianCopulaNthToDefaultEngine`) ──
+
+/// Survival-weighted risky fixed-rate bond engine (QuantLib `RiskyBondEngine`).
+///
+/// Values a [`FixedRateBond`] by weighting each coupon/redemption cashflow by `S(t_i)`
+/// and adding the recovery-on-default leg `R * face * sum_k DF(t_mid) * (S(t_{k-1}) - S(t_k))`.
+#[derive(Debug, Clone)]
+pub struct RiskyBondEngine {
+    pub hazard_curve_id: quant_market::HazardCurveId,
+    pub recovery_rate: f64,
+    pub recovery_steps_per_year: usize,
+}
+
+impl PricingEngine<FixedRateBond> for RiskyBondEngine {
+    fn price(
+        &self,
+        bond: &FixedRateBond,
+        ctx: &MarketContext,
+    ) -> Result<PricingResult, EngineError> {
+        let val_date = ctx.valuation_date();
+        if bond.is_expired(val_date) {
+            return Ok(PricingResult::from_npv(0.0));
+        }
+        let disc = ctx.curve(&bond.discount_curve_id)?;
+        let hazard = ctx.hazard_curve(&self.hazard_curve_id)?;
+        let dc = bond.day_count;
+
+        let mut risky_cf_pv = 0.0;
+        let mut rf_cf_pv = 0.0;
+        let mut t_max = 0.0_f64;
+        for cf in &bond.cashflows {
+            let pay = cf.payment_date();
+            if pay <= val_date {
+                continue;
+            }
+            let t = dc.year_fraction(val_date, pay);
+            t_max = t_max.max(t);
+            let amt = match cf {
+                CashFlow::FixedCoupon {
+                    notional,
+                    rate,
+                    accrual_fraction,
+                    ..
+                } => notional * rate * accrual_fraction,
+                CashFlow::Redemption { amount, .. } => *amount,
+                CashFlow::FloatingCoupon { .. } => 0.0,
+            };
+            let df = disc.discount_factor(t);
+            rf_cf_pv += amt * df;
+            risky_cf_pv += amt * df * hazard.survival(t);
+        }
+
+        let steps = ((t_max * self.recovery_steps_per_year.max(4) as f64).ceil() as usize).max(4);
+        let dt = t_max / steps as f64;
+        let mut recovery_pv = 0.0;
+        let mut s_prev = 1.0;
+        for k in 1..=steps {
+            let t_curr = k as f64 * dt;
+            let t_mid = (k as f64 - 0.5) * dt;
+            let s_curr = hazard.survival(t_curr);
+            recovery_pv +=
+                self.recovery_rate * bond.face_value * disc.discount_factor(t_mid) * (s_prev - s_curr);
+            s_prev = s_curr;
+        }
+
+        let npv = risky_cf_pv + recovery_pv;
+        Ok(PricingResult::from_npv(npv)
+            .with_result("risky_cf_pv", risky_cf_pv)
+            .with_result("recovery_pv", recovery_pv)
+            .with_result("risk_free_pv", rf_cf_pv)
+            .with_result("credit_valuation_adjustment", rf_cf_pv - npv))
+    }
+}
+
+/// Heterogeneous single-factor Gaussian copula engine for [`NthToDefaultBasket`].
+///
+/// Integrates over the common market factor `Z ~ N(0, 1)` via 32-point Gauss-Hermite/midpoint
+/// quadrature and evaluates exact conditional `P(defaults(t) >= nth | Z)` using a dynamic-programming
+/// Poisson-binomial distribution across all heterogeneous names in the basket.
+#[derive(Debug, Clone, Copy)]
+pub struct GaussianCopulaNthToDefaultEngine {
+    pub quad_points: usize,
+}
+
+impl Default for GaussianCopulaNthToDefaultEngine {
+    fn default() -> Self {
+        Self { quad_points: 41 }
+    }
+}
+
+impl PricingEngine<NthToDefaultBasket> for GaussianCopulaNthToDefaultEngine {
+    fn price(
+        &self,
+        basket: &NthToDefaultBasket,
+        ctx: &MarketContext,
+    ) -> Result<PricingResult, EngineError> {
+        let val_date = ctx.valuation_date();
+        if basket.is_expired(val_date) {
+            return Ok(PricingResult::from_npv(0.0));
+        }
+        let n_names = basket.hazard_curve_ids.len();
+        if n_names == 0 || basket.nth == 0 || basket.nth > n_names {
+            return Err(EngineError::InvalidInput(
+                "nth must be in 1..=hazard_curve_ids.len()".into(),
+            ));
+        }
+
+        let tenor = basket.day_count.year_fraction(val_date, basket.maturity_date);
+        let disc = ctx.curve(&basket.discount_curve_id)?;
+        let mut hazards = Vec::with_capacity(n_names);
+        for hid in &basket.hazard_curve_ids {
+            hazards.push(ctx.hazard_curve(hid)?);
+        }
+
+        let rho = basket.correlation.clamp(1e-6, 1.0 - 1e-6);
+        let sqrt_rho = rho.sqrt();
+        let sqrt_1mr = (1.0 - rho).sqrt();
+
+        // Uniform quantile grid over Z in [-5.5, 5.5] weighted by standard normal PDF
+        let n_q = self.quad_points.max(21);
+        let z_min = -5.5_f64;
+        let z_max = 5.5_f64;
+        let dz = (z_max - z_min) / n_q as f64;
+        let z_nodes: Vec<(f64, f64)> = (0..n_q)
+            .map(|i| {
+                let z = z_min + (i as f64 + 0.5) * dz;
+                let w = dz * quant_models::norm_pdf(z);
+                (z, w)
+            })
+            .collect();
+
+        // Compute unconditional survival probability P(defaults(t) < nth)
+        let basket_survival = |t: f64| -> f64 {
+            if t <= 0.0 {
+                return 1.0;
+            }
+            let mut thresholds = Vec::with_capacity(n_names);
+            for h in &hazards {
+                let pd = (1.0 - h.survival(t)).clamp(1e-12, 1.0 - 1e-12);
+                thresholds.push(quant_credit::inv_norm_cdf(pd));
+            }
+            let mut surv = 0.0;
+            let mut dp = vec![0.0_f64; basket.nth + 1];
+            for &(z, w) in &z_nodes {
+                dp.fill(0.0);
+                dp[0] = 1.0;
+                for &c_i in &thresholds {
+                    let p_i = quant_models::norm_cdf((c_i - sqrt_rho * z) / sqrt_1mr);
+                    for k in (1..=basket.nth).rev() {
+                        dp[k] = dp[k] * (1.0 - p_i) + dp[k - 1] * p_i;
+                    }
+                    dp[0] *= 1.0 - p_i;
+                }
+                let p_surv_z: f64 = dp[..basket.nth].iter().sum();
+                surv += w * p_surv_z;
+            }
+            surv.clamp(0.0, 1.0)
+        };
+
+        let freq = basket.payment_frequency.max(1);
+        let n_steps = ((tenor * freq as f64).round() as usize).max(1);
+        let dt = tenor / n_steps as f64;
+        let lgd = 1.0 - basket.recovery_rate;
+
+        let mut prot_pv = 0.0;
+        let mut prem_annuity = 0.0;
+        let mut s_prev = 1.0;
+        for k in 1..=n_steps {
+            let t_curr = k as f64 * dt;
+            let t_mid = (k as f64 - 0.5) * dt;
+            let s_curr = basket_survival(t_curr);
+            let ds = (s_prev - s_curr).max(0.0);
+            let df_curr = disc.discount_factor(t_curr);
+            let df_mid = disc.discount_factor(t_mid);
+            prot_pv += lgd * ds * df_mid;
+            prem_annuity += dt * s_curr * df_curr + 0.5 * dt * ds * df_mid;
+            s_prev = s_curr;
+        }
+
+        let fair_spread = if prem_annuity > 1e-14 {
+            prot_pv / prem_annuity
+        } else {
+            0.0
+        };
+        let pv_buyer = basket.notional * (prot_pv - basket.running_spread * prem_annuity);
+        let sign = match basket.side {
+            ProtectionSide::Buyer => 1.0,
+            ProtectionSide::Seller => -1.0,
+        };
+        Ok(PricingResult::from_npv(sign * pv_buyer)
+            .with_result("fair_spread", fair_spread)
+            .with_result("protection_leg_pv", basket.notional * prot_pv)
+            .with_result("premium_leg_annuity", basket.notional * prem_annuity))
     }
 }

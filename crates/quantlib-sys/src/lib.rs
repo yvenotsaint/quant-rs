@@ -537,6 +537,136 @@ pub mod oracle {
     ) -> Result<f64, QlError> {
         Err(QlError::NotInitialized)
     }
+
+    #[cfg(feature = "build-ql")]
+    #[allow(clippy::too_many_arguments)]
+    pub fn price_bates(
+        kind: QlOptionType,
+        spot: f64,
+        strike: f64,
+        r: f64,
+        q: f64,
+        v0: f64,
+        kappa: f64,
+        theta: f64,
+        sigma_v: f64,
+        rho: f64,
+        lambda: f64,
+        nu: f64,
+        delta: f64,
+        t_days: i32,
+    ) -> Result<f64, QlError> {
+        Ok(ffi::ql_price_bates(
+            kind as i32,
+            spot,
+            strike,
+            r,
+            q,
+            v0,
+            kappa,
+            theta,
+            sigma_v,
+            rho,
+            lambda,
+            nu,
+            delta,
+            t_days,
+        ))
+    }
+
+    #[cfg(not(feature = "build-ql"))]
+    #[allow(clippy::too_many_arguments)]
+    pub fn price_bates(
+        _kind: QlOptionType,
+        _spot: f64,
+        _strike: f64,
+        _r: f64,
+        _q: f64,
+        _v0: f64,
+        _kappa: f64,
+        _theta: f64,
+        _sigma_v: f64,
+        _rho: f64,
+        _lambda: f64,
+        _nu: f64,
+        _delta: f64,
+        _t_days: i32,
+    ) -> Result<f64, QlError> {
+        Err(QlError::NotInitialized)
+    }
+
+    #[cfg(feature = "build-ql")]
+    pub fn price_simple_chooser(
+        spot: f64,
+        strike: f64,
+        r: f64,
+        q: f64,
+        sigma: f64,
+        choose_days: i32,
+        mat_days: i32,
+    ) -> Result<f64, QlError> {
+        Ok(ffi::ql_price_simple_chooser(
+            spot,
+            strike,
+            r,
+            q,
+            sigma,
+            choose_days,
+            mat_days,
+        ))
+    }
+
+    #[cfg(not(feature = "build-ql"))]
+    pub fn price_simple_chooser(
+        _spot: f64,
+        _strike: f64,
+        _r: f64,
+        _q: f64,
+        _sigma: f64,
+        _choose_days: i32,
+        _mat_days: i32,
+    ) -> Result<f64, QlError> {
+        Err(QlError::NotInitialized)
+    }
+
+    #[cfg(feature = "build-ql")]
+    #[allow(clippy::too_many_arguments)]
+    pub fn price_forward_start(
+        kind: QlOptionType,
+        spot: f64,
+        moneyness: f64,
+        r: f64,
+        q: f64,
+        sigma: f64,
+        reset_days: i32,
+        mat_days: i32,
+    ) -> Result<f64, QlError> {
+        Ok(ffi::ql_price_forward_start(
+            kind as i32,
+            spot,
+            moneyness,
+            r,
+            q,
+            sigma,
+            reset_days,
+            mat_days,
+        ))
+    }
+
+    #[cfg(not(feature = "build-ql"))]
+    #[allow(clippy::too_many_arguments)]
+    pub fn price_forward_start(
+        _kind: QlOptionType,
+        _spot: f64,
+        _moneyness: f64,
+        _r: f64,
+        _q: f64,
+        _sigma: f64,
+        _reset_days: i32,
+        _mat_days: i32,
+    ) -> Result<f64, QlError> {
+        Err(QlError::NotInitialized)
+    }
 }
 
 // ── Per-thread QuantLib context (build-ql only) ──────────────────────────

@@ -495,3 +495,142 @@ impl Instrument for CallableFixedRateBond {
         self.bond.market_dependencies()
     }
 }
+
+
+/// Cross-currency swap paying `pay_leg` in foreign currency and receiving `receive_leg` in domestic currency.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CrossCurrencySwap {
+    pub receive_leg: Leg,
+    pub pay_leg: Leg,
+    pub domestic_curve_id: CurveId,
+    pub foreign_curve_id: CurveId,
+    /// FX spot handle (`domestic per foreign`).
+    pub fx_spot_id: quant_market::SpotId,
+    pub day_count: DayCountConvention,
+}
+
+impl Instrument for CrossCurrencySwap {
+    fn is_expired(&self, valuation_date: NaiveDate) -> bool {
+        let r_done = self.receive_leg.iter().all(|cf| cf.payment_date() <= valuation_date);
+        let p_done = self.pay_leg.iter().all(|cf| cf.payment_date() <= valuation_date);
+        r_done && p_done
+    }
+
+    fn market_dependencies(&self) -> Vec<MarketDep> {
+        vec![
+            MarketDep::Curve(self.domestic_curve_id.clone()),
+            MarketDep::Curve(self.foreign_curve_id.clone()),
+            MarketDep::Spot(self.fx_spot_id.clone()),
+        ]
+    }
+}
+
+/// Zero-Coupon Inflation-Indexed Swap (ZCIIS): exchanges fixed compounded inflation `(1 + K)^T - 1`
+/// for realized CPI ratio `CPI(T) / CPI(0) - 1`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ZeroCouponInflationSwap {
+    /// `true` = receive inflation, pay fixed; `false` = pay inflation, receive fixed.
+    pub receive_inflation: bool,
+    pub notional: f64,
+    pub fixed_rate: f64,
+    pub start_date: NaiveDate,
+    pub maturity_date: NaiveDate,
+    pub day_count: DayCountConvention,
+    pub discount_curve_id: CurveId,
+    /// Zero-coupon inflation breakeven curve handle (`zero_rate(t)` = annualized breakeven inflation).
+    pub inflation_curve_id: CurveId,
+}
+
+impl Instrument for ZeroCouponInflationSwap {
+    fn is_expired(&self, valuation_date: NaiveDate) -> bool {
+        valuation_date >= self.maturity_date
+    }
+
+    fn market_dependencies(&self) -> Vec<MarketDep> {
+        vec![
+            MarketDep::Curve(self.discount_curve_id.clone()),
+            MarketDep::Curve(self.inflation_curve_id.clone()),
+        ]
+    }
+}
+
+/// Constant Maturity Swap (CMS) single coupon paying `notional * accrual * (gearing * S_cms + spread)`
+/// with Hagan (2003) convexity adjustment.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CmsCoupon {
+    pub notional: f64,
+    pub gearing: f64,
+    pub spread: f64,
+    pub fixing_date: NaiveDate,
+    pub payment_date: NaiveDate,
+    pub accrual_fraction: f64,
+    pub swap_tenor_years: f64,
+    pub swap_frequency: usize,
+    pub day_count: DayCountConvention,
+    pub discount_curve_id: CurveId,
+    pub forward_curve_id: CurveId,
+    pub vol_surface_id: VolSurfaceId,
+}
+
+impl Instrument for CmsCoupon {
+    fn is_expired(&self, valuation_date: NaiveDate) -> bool {
+        valuation_date >= self.payment_date
+    }
+
+    fn market_dependencies(&self) -> Vec<MarketDep> {
+        vec![
+            MarketDep::Curve(self.discount_curve_id.clone()),
+            MarketDep::Curve(self.forward_curve_id.clone()),
+            MarketDep::VolSurface(self.vol_surface_id.clone()),
+        ]
+    }
+}
+
+/// Overnight-indexed interest rate future (e.g. CME 3M SOFR / ICE ESTR future) with HW1F convexity.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct OvernightIndexFuture {
+    pub start_date: NaiveDate,
+    pub end_date: NaiveDate,
+    pub day_count: DayCountConvention,
+    pub forward_curve_id: CurveId,
+}
+
+impl Instrument for OvernightIndexFuture {
+    fn is_expired(&self, valuation_date: NaiveDate) -> bool {
+        valuation_date >= self.end_date
+    }
+
+    fn market_dependencies(&self) -> Vec<MarketDep> {
+        vec![MarketDep::Curve(self.forward_curve_id.clone())]
+    }
+}
+
+/// Convertible fixed-rate bond (valued via Tsiveriotis-Fernandes equity/debt split lattice).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ConvertibleFixedRateBond {
+    pub bond: FixedRateBond,
+    /// Shares received per bond upon conversion (`conversion_ratio * spot`).
+    pub conversion_ratio: f64,
+    /// Constant credit spread over risk-free curve applied to the debt component.
+    pub credit_spread: f64,
+    pub callability: Vec<CallabilityEntry>,
+    pub spot_id: quant_market::SpotId,
+    pub dividend_curve_id: Option<CurveId>,
+    pub vol_surface_id: VolSurfaceId,
+}
+
+impl Instrument for ConvertibleFixedRateBond {
+    fn is_expired(&self, valuation_date: NaiveDate) -> bool {
+        self.bond.is_expired(valuation_date)
+    }
+
+    fn market_dependencies(&self) -> Vec<MarketDep> {
+        let mut deps = self.bond.market_dependencies();
+        deps.push(MarketDep::Spot(self.spot_id.clone()));
+        deps.push(MarketDep::VolSurface(self.vol_surface_id.clone()));
+        if let Some(q) = &self.dividend_curve_id {
+            deps.push(MarketDep::Curve(q.clone()));
+        }
+        deps
+    }
+}
