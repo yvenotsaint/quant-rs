@@ -6,6 +6,8 @@
 
 #![forbid(unsafe_code)]
 
+pub mod xva;
+
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -17,6 +19,8 @@ pub enum RiskError {
     BadConfidence(f64),
     #[error("invalid volatility: {0}")]
     BadVolatility(f64),
+    #[error("invalid time grid or exposure dimensions: {0}")]
+    BadGrid(String),
 }
 
 fn clean_sorted(returns: &[f64]) -> Result<Vec<f64>, RiskError> {

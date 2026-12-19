@@ -876,7 +876,9 @@ dependencies = [
 name = "quant-risk"
 version = "0.1.0"
 dependencies = [
+ "quant-credit",
  "quant-curves",
+ "quant-mc",
  "quant-surfaces",
  "rust_decimal",
  "serde",
