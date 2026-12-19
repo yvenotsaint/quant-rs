@@ -277,5 +277,34 @@ pub mod ffi {
             q: f64,
             t_days: i32,
         ) -> f64;
+
+        #[allow(clippy::too_many_arguments)]
+        fn ql_price_quanto_vanilla(
+            option_type: i32,
+            spot: f64,
+            strike: f64,
+            r_dom: f64,
+            r_for: f64,
+            q: f64,
+            sigma_s: f64,
+            sigma_fx: f64,
+            rho_s_fx: f64,
+            t_days: i32,
+        ) -> f64;
+
+        #[allow(clippy::too_many_arguments)]
+        fn ql_price_double_barrier(
+            option_type: i32,
+            is_knock_out: bool,
+            spot: f64,
+            strike: f64,
+            lower_barrier: f64,
+            upper_barrier: f64,
+            rebate: f64,
+            r: f64,
+            q: f64,
+            sigma: f64,
+            t_days: i32,
+        ) -> f64;
     }
 }

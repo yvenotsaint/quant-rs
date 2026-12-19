@@ -174,4 +174,13 @@ double ql_implied_vol_bs(
     int option_type, double target_price, double spot, double strike,
     double r, double q, int t_days);
 
+double ql_price_quanto_vanilla(
+    int option_type, double spot, double strike, double r_dom, double r_for, double q,
+    double sigma_s, double sigma_fx, double rho_s_fx, int t_days);
+
+double ql_price_double_barrier(
+    int option_type, bool is_knock_out, double spot, double strike,
+    double lower_barrier, double upper_barrier, double rebate,
+    double r, double q, double sigma, int t_days);
+
 }  // namespace ql_sys

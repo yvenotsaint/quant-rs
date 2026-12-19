@@ -768,6 +768,7 @@ dependencies = [
  "quant-mc",
  "quant-models",
  "quant-pde",
+ "quant-rates-models",
  "quant-surfaces",
 ]
 

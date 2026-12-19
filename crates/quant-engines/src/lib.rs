@@ -9,15 +9,22 @@ pub mod options;
 pub mod rates;
 pub mod tree;
 
-pub use credit::{IsdaCdsEngine, MidpointCdsEngine, PayoffDslMcEngine};
+pub use credit::{
+    BlackCdsOptionEngine, GaussianLhpCdoEngine, IsdaCdsEngine, MidpointCdsEngine,
+    PayoffDslMcEngine,
+};
 pub use options::{
-    AnalyticBachelierEngine, AnalyticBlack76Engine, AnalyticBlackScholesEngine,
-    AnalyticHestonEngine, BjerksundStenslandEngine, Fd1dCrankNicolsonEngine,
-    FdBlackScholesBarrierEngine, FdHestonVanillaEngine, McGbmEngine, McLocalVolEngine,
+    AnalyticAsianEngine, AnalyticBachelierEngine, AnalyticBlack76Engine,
+    AnalyticBlackScholesEngine, AnalyticDoubleBarrierEngine, AnalyticHestonEngine,
+    AnalyticInverseOptionEngine, AnalyticLookbackEngine, AnalyticQuantoEngine,
+    AnalyticVarianceSwapEngine, BjerksundStenslandEngine, Fd1dCrankNicolsonEngine,
+    FdBlackScholesBarrierEngine, FdHestonVanillaEngine, McAmericanEngine, McGbmEngine,
+    McLocalVolEngine,
 };
 pub use rates::{
     BachelierCapFloorEngine, BachelierSwaptionEngine, BlackCapFloorEngine, BlackSwaptionEngine,
-    DiscountingBondEngine, DiscountingFraEngine, DiscountingSwapEngine,
+    DiscountingBondEngine, DiscountingFraEngine, DiscountingSwapEngine, Hw1fBermudanSwaptionEngine,
+    TreeCallableFixedRateBondEngine,
 };
 pub use tree::{BinomialTreeEngine, BinomialTreeKind};
 
@@ -407,5 +414,304 @@ mod tests {
             "PayoffDslMcEngine Call={} vs BS=10.4506",
             dsl_res.npv
         );
+    }
+
+    #[test]
+    fn wave6_instruments_and_engines_smoke_and_consistency() {
+        use quant_instruments::{
+            AsianAveragingKind, AsianOption, BermudanSwaption, CallabilityEntry,
+            CallableFixedRateBond, CdsOption, DoubleBarrierOption, InverseOption, LookbackOption,
+            LookbackStrikeKind, QuantoVanillaOption, SyntheticCdo, VarianceSwap,
+        };
+        use quant_models::double_barrier::DoubleBarrierKind;
+
+        let d0 = NaiveDate::from_ymd_opt(2026, 1, 1).unwrap();
+        let d1 = NaiveDate::from_ymd_opt(2027, 1, 1).unwrap();
+        let d2 = NaiveDate::from_ymd_opt(2028, 1, 1).unwrap();
+        let d5 = NaiveDate::from_ymd_opt(2031, 1, 1).unwrap();
+
+        let ctx = MarketContext::new(d0)
+            .with_spot("EQ", 100.0)
+            .with_spot("BTC", 100_000.0)
+            .with_curve("USD", Arc::new(FlatCurve::new(0.05)))
+            .with_curve("EUR", Arc::new(FlatCurve::new(0.03)))
+            .with_curve("DIV", Arc::new(FlatCurve::new(0.02)))
+            .with_curve("BTC_YIELD", Arc::new(FlatCurve::new(0.04)))
+            .with_vol_surface("EQ_VOL", Arc::new(FlatVol { sigma: 0.20 }))
+            .with_vol_surface("FX_VOL", Arc::new(FlatVol { sigma: 0.12 }))
+            .with_vol_surface("BTC_VOL", Arc::new(FlatVol { sigma: 0.60 }))
+            .with_vol_surface("CDS_VOL", Arc::new(FlatVol { sigma: 0.35 }))
+            .with_hazard_curve(
+                "ACME",
+                Arc::new(HazardCurve::new(vec![1.0, 5.0], vec![0.02, 0.02]).unwrap()),
+            );
+
+        // 1. Asian (Geometric <= Arithmetic <= European)
+        let asian_geo = AsianOption {
+            kind: OptionKind::Call,
+            averaging: AsianAveragingKind::Geometric,
+            strike: 100.0,
+            expiry: d1,
+            n_fixings: None,
+            day_count: DayCountConvention::Act365F,
+            spot_id: SpotId::from("EQ"),
+            discount_curve_id: CurveId::from("USD"),
+            dividend_curve_id: Some(CurveId::from("DIV")),
+            vol_surface_id: VolSurfaceId::from("EQ_VOL"),
+        };
+        let mut asian_arith = asian_geo.clone();
+        asian_arith.averaging = AsianAveragingKind::Arithmetic;
+        let geo_px = AnalyticAsianEngine.price(&asian_geo, &ctx).unwrap().npv;
+        let arith_px = AnalyticAsianEngine.price(&asian_arith, &ctx).unwrap().npv;
+        assert!(geo_px > 0.0 && arith_px >= geo_px - 1e-6);
+
+        // 2. Lookback (Floating Call > Vanilla Call)
+        let lb = LookbackOption {
+            kind: OptionKind::Call,
+            strike_kind: LookbackStrikeKind::Floating,
+            strike: 100.0,
+            observed_extremum: None,
+            expiry: d1,
+            day_count: DayCountConvention::Act365F,
+            spot_id: SpotId::from("EQ"),
+            discount_curve_id: CurveId::from("USD"),
+            dividend_curve_id: Some(CurveId::from("DIV")),
+            vol_surface_id: VolSurfaceId::from("EQ_VOL"),
+        };
+        let lb_px = AnalyticLookbackEngine.price(&lb, &ctx).unwrap().npv;
+        assert!(lb_px > 12.0, "Lookback floating call should exceed vanilla: {lb_px}");
+
+        // 3. VarianceSwap on flat 20% vol surface => fair_vol ≈ 0.20
+        let vs = VarianceSwap {
+            notional: 100_000.0,
+            strike_variance: 0.04,
+            maturity: d1,
+            day_count: DayCountConvention::Act365F,
+            spot_id: SpotId::from("EQ"),
+            discount_curve_id: CurveId::from("USD"),
+            dividend_curve_id: Some(CurveId::from("DIV")),
+            vol_surface_id: VolSurfaceId::from("EQ_VOL"),
+        };
+        let vs_res = AnalyticVarianceSwapEngine::default().price(&vs, &ctx).unwrap();
+        let fair_vol = vs_res.result("fair_vol").unwrap();
+        assert!((fair_vol - 0.20).abs() < 0.005, "fair_vol={fair_vol}");
+
+        // 4. InverseOption (BTC-USD coin-margined with non-zero coin yield)
+        let inv = InverseOption {
+            kind: OptionKind::Call,
+            strike: 100_000.0,
+            expiry: d1,
+            contract_size: 1.0,
+            quantity: 1.0,
+            day_count: DayCountConvention::Act365F,
+            spot_id: SpotId::from("BTC"),
+            forward_id: None,
+            coin_discount_curve_id: Some(CurveId::from("BTC_YIELD")),
+            vol_surface_id: VolSurfaceId::from("BTC_VOL"),
+        };
+        let inv_res = AnalyticInverseOptionEngine.price(&inv, &ctx).unwrap();
+        assert!(inv_res.npv > 0.15 && inv_res.npv < 0.30, "inv_coin={}", inv_res.npv);
+        assert!(inv_res.result("price_usd").unwrap() > 15_000.0);
+
+        // 5. QuantoVanillaOption
+        let quanto = QuantoVanillaOption {
+            kind: OptionKind::Call,
+            strike: 100.0,
+            fx_rate: 1.10,
+            correlation: -0.35,
+            expiry: d1,
+            day_count: DayCountConvention::Act365F,
+            spot_id: SpotId::from("EQ"),
+            domestic_curve_id: CurveId::from("USD"),
+            foreign_curve_id: CurveId::from("EUR"),
+            dividend_curve_id: Some(CurveId::from("DIV")),
+            vol_surface_id: VolSurfaceId::from("EQ_VOL"),
+            fx_vol_surface_id: VolSurfaceId::from("FX_VOL"),
+        };
+        let q_res = AnalyticQuantoEngine.price(&quanto, &ctx).unwrap();
+        assert!(q_res.npv > 0.0 && q_res.result("fx_vega").unwrap().is_finite());
+
+        // 6. DoubleBarrierOption (KO + KI == Vanilla)
+        let db_ko = DoubleBarrierOption {
+            kind: OptionKind::Call,
+            barrier_kind: DoubleBarrierKind::KnockOut,
+            strike: 100.0,
+            lower_barrier: 80.0,
+            upper_barrier: 125.0,
+            rebate: 0.0,
+            expiry: d1,
+            day_count: DayCountConvention::Act365F,
+            spot_id: SpotId::from("EQ"),
+            discount_curve_id: CurveId::from("USD"),
+            dividend_curve_id: Some(CurveId::from("DIV")),
+            vol_surface_id: VolSurfaceId::from("EQ_VOL"),
+        };
+        let mut db_ki = db_ko.clone();
+        db_ki.barrier_kind = DoubleBarrierKind::KnockIn;
+        let ko_px = AnalyticDoubleBarrierEngine::default().price(&db_ko, &ctx).unwrap().npv;
+        let ki_px = AnalyticDoubleBarrierEngine::default().price(&db_ki, &ctx).unwrap().npv;
+        let van_px = AnalyticBlackScholesEngine
+            .price(
+                &EuropeanOption {
+                    kind: OptionKind::Call,
+                    strike: 100.0,
+                    expiry: d1,
+                    day_count: DayCountConvention::Act365F,
+                    spot_id: SpotId::from("EQ"),
+                    discount_curve_id: CurveId::from("USD"),
+                    dividend_curve_id: Some(CurveId::from("DIV")),
+                    vol_surface_id: VolSurfaceId::from("EQ_VOL"),
+                },
+                &ctx,
+            )
+            .unwrap()
+            .npv;
+        assert!((ko_px + ki_px - van_px).abs() < 1e-10);
+
+        // 7. McAmericanEngine (Longstaff-Schwartz) vs BinomialTreeEngine::crr(400)
+        let am_put = AmericanOption {
+            kind: OptionKind::Put,
+            strike: 100.0,
+            expiry: d1,
+            day_count: DayCountConvention::Act365F,
+            spot_id: SpotId::from("EQ"),
+            discount_curve_id: CurveId::from("USD"),
+            dividend_curve_id: Some(CurveId::from("DIV")),
+            vol_surface_id: VolSurfaceId::from("EQ_VOL"),
+        };
+        let lsm = McAmericanEngine {
+            paths: 20_000,
+            steps: 40,
+            seed: 42,
+        }
+        .price(&am_put, &ctx)
+        .unwrap();
+        let crr = BinomialTreeEngine::crr(400).price(&am_put, &ctx).unwrap();
+        assert!(
+            (lsm.npv - crr.npv).abs() < 0.20,
+            "LSM={} vs CRR={}",
+            lsm.npv,
+            crr.npv
+        );
+
+        // 8. Hw1fBermudanSwaptionEngine
+        let idx = IndexSpec {
+            id: IndexId::from("USD_SOFR"),
+            forward_curve_id: CurveId::from("USD"),
+            day_count: DayCountConvention::Act360,
+            calendar: FinancialCalendar::Usny,
+        };
+        let swap = VanillaSwap::from_schedule(
+            SwapSide::Payer,
+            d1,
+            d5,
+            1_000_000.0,
+            0.05,
+            Frequency::Annual,
+            Frequency::Annual,
+            FinancialCalendar::Usny,
+            RollConvention::ModifiedFollowing,
+            DayCountConvention::Act365F,
+            DayCountConvention::Act365F,
+            idx,
+            "USD",
+        )
+        .unwrap();
+        let berm = BermudanSwaption {
+            underlying: swap,
+            exercise_dates: vec![d1, d2],
+            day_count: DayCountConvention::Act365F,
+        };
+        let berm_res = Hw1fBermudanSwaptionEngine {
+            mean_reversion: 0.05,
+            sigma: 0.01,
+            paths: 2_000,
+            seed: 7,
+        }
+        .price(&berm, &ctx)
+        .unwrap();
+        assert!(berm_res.npv > 0.0, "Bermudan swaption NPV={}", berm_res.npv);
+
+        // 9. TreeCallableFixedRateBondEngine (callable <= straight <= puttable)
+        let bond = FixedRateBond::from_schedule(
+            d0,
+            d5,
+            100.0,
+            0.06,
+            Frequency::Semiannual,
+            FinancialCalendar::Usny,
+            RollConvention::ModifiedFollowing,
+            DayCountConvention::Act365F,
+            StubRule::ShortInitial,
+            "USD",
+        )
+        .unwrap();
+        let callable = CallableFixedRateBond {
+            bond: bond.clone(),
+            callability: vec![CallabilityEntry {
+                date: d2,
+                clean_price: 100.0,
+                is_call: true,
+            }],
+        };
+        let puttable = CallableFixedRateBond {
+            bond,
+            callability: vec![CallabilityEntry {
+                date: d2,
+                clean_price: 100.0,
+                is_call: false,
+            }],
+        };
+        let tree_eng = TreeCallableFixedRateBondEngine {
+            mean_reversion: 0.03,
+            sigma: 0.015,
+            time_steps: 100,
+        };
+        let call_res = tree_eng.price(&callable, &ctx).unwrap();
+        let put_res = tree_eng.price(&puttable, &ctx).unwrap();
+        let straight_npv = call_res.result("straight_bond_npv").unwrap();
+        assert!(
+            call_res.npv < straight_npv && put_res.npv > straight_npv,
+            "call={} straight={} put={}",
+            call_res.npv,
+            straight_npv,
+            put_res.npv
+        );
+
+        // 10. GaussianLhpCdoEngine
+        let cdo = SyntheticCdo {
+            side: ProtectionSide::Buyer,
+            notional: 10_000_000.0,
+            attachment: 0.03,
+            detachment: 0.07,
+            running_spread: 0.01,
+            recovery_rate: 0.40,
+            correlation: 0.30,
+            maturity_date: d5,
+            payment_frequency: 4,
+            day_count: DayCountConvention::Act365F,
+            discount_curve_id: CurveId::from("USD"),
+            hazard_curve_id: HazardCurveId::from("ACME"),
+        };
+        let cdo_res = GaussianLhpCdoEngine::default().price(&cdo, &ctx).unwrap();
+        assert!(cdo_res.npv.is_finite());
+
+        // 11. BlackCdsOptionEngine (payer CDS option > 0)
+        let cdso = CdsOption {
+            side: ProtectionSide::Buyer,
+            notional: 10_000_000.0,
+            strike_spread: 0.012,
+            recovery_rate: 0.40,
+            option_expiry: d1,
+            cds_maturity: d5,
+            payment_frequency: 4,
+            day_count: DayCountConvention::Act365F,
+            knock_out_on_default: false,
+            discount_curve_id: CurveId::from("USD"),
+            hazard_curve_id: HazardCurveId::from("ACME"),
+            vol_surface_id: VolSurfaceId::from("CDS_VOL"),
+        };
+        let cdso_res = BlackCdsOptionEngine.price(&cdso, &ctx).unwrap();
+        assert!(cdso_res.npv > 0.0 && cdso_res.result("forward_spread").unwrap() > 0.01);
     }
 }

@@ -174,6 +174,54 @@ pub fn inverse_option_price_and_greeks(
     })
 }
 
+/// Coin-margined, coin-settled European option with non-zero coin discounting rate `r_coin`
+/// (e.g. staking / coin borrow yield). Collapses identically to [`inverse_option`] when `r_coin == 0.0`.
+///
+/// Under the coin risk-neutral measure with discount factor `df_coin = exp(-r_coin * T)`:
+/// `V_coin = df_coin * V_coin(r=0)`, with exact `theta_coin` adjusted by `+r_coin * price_coin`.
+#[allow(clippy::too_many_arguments)]
+pub fn inverse_option_with_rates(
+    kind: OptionKind,
+    spot: f64,
+    forward: f64,
+    strike: f64,
+    r_coin: f64,
+    sigma: f64,
+    tenor_years: f64,
+    contract_size: f64,
+    quantity: f64,
+) -> Result<InverseOptionGreeks, ModelError> {
+    let mut g = inverse_option_price_and_greeks(
+        kind,
+        quantity,
+        contract_size,
+        forward,
+        spot,
+        strike,
+        sigma,
+        tenor_years,
+    )?;
+    if r_coin == 0.0 || tenor_years <= 0.0 {
+        return Ok(g);
+    }
+    let df = (-r_coin * tenor_years).exp();
+    g.price_coin *= df;
+    g.price_usd *= df;
+    g.delta_bs76 *= df;
+    g.delta_adj *= df;
+    g.delta_coin *= df;
+    g.delta_usd *= df;
+    g.gamma_coin *= df;
+    g.gamma_usd *= df;
+    g.vega_coin *= df;
+    g.vega_usd *= df;
+    g.theta_coin = g.theta_coin * df + r_coin * g.price_coin;
+    g.theta_usd = spot * g.theta_coin;
+    g.vanna_coin *= df;
+    g.volga_coin *= df;
+    Ok(g)
+}
+
 /// Exact Black-76 option price (scalar helper avoiding extra Greek work inside Brent).
 #[inline]
 fn black_76_price_only(

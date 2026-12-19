@@ -1563,6 +1563,7 @@ pub mod bond_zspread;
 pub mod capfloor;
 pub mod credit_re;
 pub mod dividend_swap;
+pub mod double_barrier;
 pub mod futures;
 pub mod garman_kohlhagen;
 pub mod heston_analytic;
@@ -1571,6 +1572,7 @@ pub mod inverse_option;
 pub mod lookback;
 pub mod margrabe;
 pub mod perp;
+pub mod quanto;
 pub mod repo;
 pub mod sabr_re;
 #[cfg(feature = "simd")]

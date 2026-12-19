@@ -4,9 +4,9 @@
 use chrono::NaiveDate;
 use pe_conventions::DayCountConvention;
 use quant_instruments::{
-    CapFloor, CapFloorKind, CashFlow, EngineError, FixedRateBond, FloatingRateBond,
-    ForwardRateAgreement, IndexSpec, Instrument, Leg, OisSwap, PricingEngine, PricingResult,
-    SwapSide, Swaption, VanillaSwap, ZeroCouponBond,
+    BermudanSwaption, CallableFixedRateBond, CapFloor, CapFloorKind, CashFlow, EngineError,
+    FixedRateBond, FloatingRateBond, ForwardRateAgreement, IndexSpec, Instrument, Leg, OisSwap,
+    PricingEngine, PricingResult, SwapSide, Swaption, VanillaSwap, ZeroCouponBond,
 };
 use quant_market::MarketContext;
 use quant_models::{swaption_bachelier, swaption_black, SwaptionKind};
@@ -579,5 +579,227 @@ impl PricingEngine<ForwardRateAgreement> for DiscountingFraEngine {
         let npv = sign * fra.notional * (fwd_rate - fra.strike_rate) * tau * df_disc_s
             / (1.0 + fwd_rate * tau);
         Ok(PricingResult::from_npv(npv).with_result("forward_rate", fwd_rate))
+    }
+}
+
+
+// ── Wave 6A & 6B Rates Engines ───────────────────────────────────────────────
+
+/// Hull-White 1F Longstaff-Schwartz Monte Carlo engine for [`BermudanSwaption`].
+#[derive(Debug, Clone, Copy)]
+pub struct Hw1fBermudanSwaptionEngine {
+    pub mean_reversion: f64,
+    pub sigma: f64,
+    pub paths: usize,
+    pub seed: u64,
+}
+
+impl Default for Hw1fBermudanSwaptionEngine {
+    fn default() -> Self {
+        Self {
+            mean_reversion: 0.05,
+            sigma: 0.01,
+            paths: 10_000,
+            seed: 42,
+        }
+    }
+}
+
+struct CurveRef<'a>(&'a dyn quant_curves::Curve);
+
+impl quant_curves::Curve for CurveRef<'_> {
+    fn zero_rate(&self, t: f64) -> f64 {
+        self.0.zero_rate(t)
+    }
+    fn discount_factor(&self, t: f64) -> f64 {
+        self.0.discount_factor(t)
+    }
+    fn forward_rate(&self, t1: f64, t2: f64) -> f64 {
+        self.0.forward_rate(t1, t2)
+    }
+}
+
+impl PricingEngine<BermudanSwaption> for Hw1fBermudanSwaptionEngine {
+    fn price(
+        &self,
+        swaption: &BermudanSwaption,
+        ctx: &MarketContext,
+    ) -> Result<PricingResult, EngineError> {
+        let val_date = ctx.valuation_date();
+        if swaption.is_expired(val_date) {
+            return Ok(PricingResult::from_npv(0.0));
+        }
+        let disc = ctx.curve(&swaption.underlying.discount_curve_id)?;
+        let hw = quant_rates_models::HullWhite1F::new(self.mean_reversion, self.sigma)
+            .map_err(|e| EngineError::InvalidInput(e.to_string()))?;
+        let ex_times: Vec<f64> = swaption
+            .exercise_dates
+            .iter()
+            .map(|&d| swaption.day_count.year_fraction(val_date, d))
+            .filter(|&t| t > 1e-8)
+            .collect();
+        if ex_times.is_empty() {
+            return Ok(PricingResult::from_npv(0.0));
+        }
+        let unit_pv = quant_rates_models::bermudan::bermudan_swaption_lsm(
+            &hw,
+            &CurveRef(disc),
+            swaption.underlying.fixed_rate,
+            &ex_times,
+            self.paths,
+            self.seed,
+        )
+        .map_err(|e| EngineError::Numerical(e.to_string()))?;
+        Ok(PricingResult::from_npv(unit_pv * swaption.underlying.notional))
+    }
+}
+
+/// Hull-White 1F short-rate lattice engine for [`CallableFixedRateBond`].
+///
+/// Builds a recombining binomial short-rate tree calibrated to the initial discount curve
+/// (`alpha_i` drift matching zero-coupon bond prices at every step) and performs backward
+/// induction with issuer call caps (`min(V, call_dirty)`) and holder put floors (`max(V, put_dirty)`).
+#[derive(Debug, Clone, Copy)]
+pub struct TreeCallableFixedRateBondEngine {
+    pub mean_reversion: f64,
+    pub sigma: f64,
+    pub time_steps: usize,
+}
+
+impl Default for TreeCallableFixedRateBondEngine {
+    fn default() -> Self {
+        Self {
+            mean_reversion: 0.03,
+            sigma: 0.01,
+            time_steps: 100,
+        }
+    }
+}
+
+impl PricingEngine<CallableFixedRateBond> for TreeCallableFixedRateBondEngine {
+    fn price(
+        &self,
+        callable: &CallableFixedRateBond,
+        ctx: &MarketContext,
+    ) -> Result<PricingResult, EngineError> {
+        let val_date = ctx.valuation_date();
+        if callable.is_expired(val_date) {
+            return Ok(PricingResult::from_npv(0.0));
+        }
+        let disc = ctx.curve(&callable.bond.discount_curve_id)?;
+        let dc = callable.bond.day_count;
+
+        // Straight bond NPV via DiscountingBondEngine for embedded-option diagnostics
+        let straight = DiscountingBondEngine.price(&callable.bond, ctx)?;
+
+        // Collect future cashflows (t > 0)
+        let mut cf_times = Vec::new();
+        let mut cf_amounts = Vec::new();
+        let mut t_max = 0.0_f64;
+        for cf in &callable.bond.cashflows {
+            let pay = cf.payment_date();
+            if pay <= val_date {
+                continue;
+            }
+            let t = dc.year_fraction(val_date, pay);
+            let amt = match cf {
+                CashFlow::FixedCoupon {
+                    notional,
+                    rate,
+                    accrual_fraction,
+                    ..
+                } => notional * rate * accrual_fraction,
+                CashFlow::Redemption { amount, .. } => *amount,
+                CashFlow::FloatingCoupon { .. } => 0.0,
+            };
+            t_max = t_max.max(t);
+            cf_times.push(t);
+            cf_amounts.push(amt);
+        }
+        if t_max <= 0.0 {
+            return Ok(PricingResult::from_npv(0.0));
+        }
+
+        let n = self.time_steps.max(10);
+        let dt = t_max / n as f64;
+        let dx = self.sigma * dt.sqrt();
+        let a = self.mean_reversion.max(1e-6);
+
+        // Step 1: Forward induction of Arrow-Debreu state prices Q[i][j] to calibrate drift alpha[i]
+        // so that sum_j Q[i][j] * exp(-(alpha[i] + x_j) * dt) == P(0, (i+1)*dt).
+        let mut alphas = vec![0.0_f64; n];
+        let mut q_curr = vec![1.0_f64]; // step 0: single state x = 0
+        for i in 0..n {
+            let p_target = disc.discount_factor((i + 1) as f64 * dt).max(1e-12);
+            let mut sum_weighted = 0.0;
+            for (j, &q_val) in q_curr.iter().enumerate() {
+                let x_j = (2.0 * j as f64 - i as f64) * dx;
+                sum_weighted += q_val * (-x_j * dt).exp();
+            }
+            let alpha_i = (sum_weighted / p_target).ln() / dt;
+            alphas[i] = alpha_i;
+
+            // Advance Arrow-Debreu prices to step i + 1 with mean-reverting probabilities
+            let mut q_next = vec![0.0_f64; i + 2];
+            for (j, &q_val) in q_curr.iter().enumerate() {
+                let x_j = (2.0 * j as f64 - i as f64) * dx;
+                let r_ij = alpha_i + x_j;
+                let df_ij = (-r_ij * dt).exp();
+                let p_up = (0.5 - 0.5 * a * x_j * dt / dx).clamp(0.05, 0.95);
+                q_next[j + 1] += q_val * df_ij * p_up;
+                q_next[j] += q_val * df_ij * (1.0 - p_up);
+            }
+            q_curr = q_next;
+        }
+
+        // Map cashflows and callability onto nearest lattice step
+        let mut step_cf = vec![0.0_f64; n + 1];
+        for (&t, &amt) in cf_times.iter().zip(cf_amounts.iter()) {
+            let idx = ((t / dt).round() as usize).min(n);
+            step_cf[idx] += amt;
+        }
+        let mut step_call: Vec<Option<(f64, bool)>> = vec![None; n + 1];
+        for entry in &callable.callability {
+            if entry.date > val_date {
+                let t = dc.year_fraction(val_date, entry.date);
+                if t > 0.0 && t < t_max {
+                    let idx = ((t / dt).round() as usize).min(n - 1).max(1);
+                    step_call[idx] = Some((entry.clean_price, entry.is_call));
+                }
+            }
+        }
+
+        // Step 2: Backward induction
+        let mut v = vec![step_cf[n]; n + 1];
+        for i in (0..n).rev() {
+            let mut v_prev = vec![0.0_f64; i + 1];
+            let alpha_i = alphas[i];
+            for j in 0..=i {
+                let x_j = (2.0 * j as f64 - i as f64) * dx;
+                let r_ij = alpha_i + x_j;
+                let df_ij = (-r_ij * dt).exp();
+                let p_up = (0.5 - 0.5 * a * x_j * dt / dx).clamp(0.05, 0.95);
+                let mut cont = df_ij * (p_up * v[j + 1] + (1.0 - p_up) * v[j]);
+                if let Some((strike_px, is_call)) = step_call[i] {
+                    cont = if is_call {
+                        cont.min(strike_px)
+                    } else {
+                        cont.max(strike_px)
+                    };
+                }
+                v_prev[j] = cont + step_cf[i];
+            }
+            v = v_prev;
+        }
+
+        let npv = v[0];
+        let accrued = straight.result("accrued_interest").unwrap_or(0.0);
+        let embedded = straight.npv - npv;
+        Ok(PricingResult::from_npv(npv)
+            .with_result("dirty_price", npv)
+            .with_result("clean_price", npv - accrued)
+            .with_result("accrued_interest", accrued)
+            .with_result("straight_bond_npv", straight.npv)
+            .with_result("embedded_option_value", embedded))
     }
 }

@@ -16,7 +16,8 @@ quant-market      = { workspace = true }
 quant-models      = { workspace = true }
 quant-mc          = { workspace = true }
 quant-pde         = { workspace = true }
-quant-credit      = { workspace = true }
-quant-instruments = { workspace = true }
+quant-credit       = { workspace = true }
+quant-rates-models = { workspace = true }
+quant-instruments  = { workspace = true }
 payoff-dsl        = { workspace = true }
 chrono            = { workspace = true }

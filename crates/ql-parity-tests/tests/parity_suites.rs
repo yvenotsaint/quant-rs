@@ -728,6 +728,66 @@ fn run_suite_9_heston_and_capfloor() -> SuiteScore {
     }
 }
 
+fn run_suite_10_quanto_and_double_barrier() -> SuiteScore {
+    use quant_models::double_barrier::{double_barrier_ikeda_kunitomo, DoubleBarrierKind};
+    use quant_models::quanto::quanto_option_price;
+
+    let mut max_abs = 0.0;
+    let mut max_rel = 0.0;
+    let mut cases = 0;
+    let tol = 1e-6;
+
+    // 1. Quanto Vanilla Calls & Puts vs QuantLib QuantoEngine
+    for (kind, ql_kind, spot, strike, rd, rf, q, ss, sfx, rho) in [
+        (OptionKind::Call, QlOptionType::Call, 100.0, 100.0, 0.05, 0.03, 0.02, 0.20, 0.12, -0.35),
+        (OptionKind::Put, QlOptionType::Put, 100.0, 105.0, 0.05, 0.03, 0.02, 0.25, 0.15, 0.40),
+        (OptionKind::Call, QlOptionType::Call, 105.0, 95.0, 0.04, 0.01, 0.00, 0.30, 0.10, -0.60),
+        (OptionKind::Put, QlOptionType::Put, 95.0, 100.0, 0.06, 0.02, 0.01, 0.18, 0.10, 0.25),
+    ] {
+        let rust_px =
+            quanto_option_price(kind, spot, strike, rd, rf, q, ss, sfx, rho, 1.0, 1.0).unwrap();
+        if oracle::HAS_QUANTLIB_CPP {
+            let ql_px = oracle::price_quanto_vanilla(
+                ql_kind, spot, strike, rd, rf, q, ss, sfx, rho, 365,
+            )
+            .unwrap();
+            record_err(&mut max_abs, &mut max_rel, rust_px, ql_px);
+        }
+        cases += 1;
+    }
+
+    // 2. Double Barrier KnockOut & KnockIn Calls & Puts vs QuantLib AnalyticDoubleBarrierEngine
+    for (kind, ql_kind, bkind, is_ko, strike, lo, hi) in [
+        (OptionKind::Call, QlOptionType::Call, DoubleBarrierKind::KnockOut, true, 100.0, 80.0, 125.0),
+        (OptionKind::Put, QlOptionType::Put, DoubleBarrierKind::KnockOut, true, 100.0, 80.0, 125.0),
+        (OptionKind::Call, QlOptionType::Call, DoubleBarrierKind::KnockIn, false, 100.0, 80.0, 125.0),
+        (OptionKind::Put, QlOptionType::Put, DoubleBarrierKind::KnockIn, false, 105.0, 75.0, 130.0),
+    ] {
+        let rust_px = double_barrier_ikeda_kunitomo(
+            kind, bkind, 100.0, strike, lo, hi, 0.0, 0.05, 0.02, 0.20, 1.0, 10,
+        )
+        .unwrap();
+        if oracle::HAS_QUANTLIB_CPP {
+            let ql_px = oracle::price_double_barrier(
+                ql_kind, is_ko, 100.0, strike, lo, hi, 0.0, 0.05, 0.02, 0.20, 365,
+            )
+            .unwrap();
+            record_err(&mut max_abs, &mut max_rel, rust_px, ql_px);
+        }
+        cases += 1;
+    }
+
+    SuiteScore {
+        suite: "Suite 10: Quanto & Double Barrier".into(),
+        mode: if oracle::HAS_QUANTLIB_CPP { "quantlib-cpp" } else { "rust-only" }.into(),
+        cases,
+        max_abs_err: max_abs,
+        max_rel_err: max_rel,
+        tolerance: tol,
+        passed: max_abs <= tol,
+    }
+}
+
 #[test]
 fn run_all_seven_parity_suites_and_emit_scorecard() {
     let scorecard = ParityScorecard {
@@ -742,6 +802,7 @@ fn run_all_seven_parity_suites_and_emit_scorecard() {
             run_suite_7_risk_and_scenarios(),
             run_suite_8_exotics_and_bs2002(),
             run_suite_9_heston_and_capfloor(),
+            run_suite_10_quanto_and_double_barrier(),
         ],
     };
 

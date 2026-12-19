@@ -444,6 +444,99 @@ pub mod oracle {
     ) -> Result<f64, QlError> {
         Err(QlError::NotInitialized)
     }
+
+    #[cfg(feature = "build-ql")]
+    #[allow(clippy::too_many_arguments)]
+    pub fn price_quanto_vanilla(
+        kind: QlOptionType,
+        spot: f64,
+        strike: f64,
+        r_dom: f64,
+        r_for: f64,
+        q: f64,
+        sigma_s: f64,
+        sigma_fx: f64,
+        rho_s_fx: f64,
+        t_days: i32,
+    ) -> Result<f64, QlError> {
+        Ok(ffi::ql_price_quanto_vanilla(
+            kind as i32,
+            spot,
+            strike,
+            r_dom,
+            r_for,
+            q,
+            sigma_s,
+            sigma_fx,
+            rho_s_fx,
+            t_days,
+        ))
+    }
+
+    #[cfg(not(feature = "build-ql"))]
+    #[allow(clippy::too_many_arguments)]
+    pub fn price_quanto_vanilla(
+        _kind: QlOptionType,
+        _spot: f64,
+        _strike: f64,
+        _r_dom: f64,
+        _r_for: f64,
+        _q: f64,
+        _sigma_s: f64,
+        _sigma_fx: f64,
+        _rho_s_fx: f64,
+        _t_days: i32,
+    ) -> Result<f64, QlError> {
+        Err(QlError::NotInitialized)
+    }
+
+    #[cfg(feature = "build-ql")]
+    #[allow(clippy::too_many_arguments)]
+    pub fn price_double_barrier(
+        kind: QlOptionType,
+        is_knock_out: bool,
+        spot: f64,
+        strike: f64,
+        lower_barrier: f64,
+        upper_barrier: f64,
+        rebate: f64,
+        r: f64,
+        q: f64,
+        sigma: f64,
+        t_days: i32,
+    ) -> Result<f64, QlError> {
+        Ok(ffi::ql_price_double_barrier(
+            kind as i32,
+            is_knock_out,
+            spot,
+            strike,
+            lower_barrier,
+            upper_barrier,
+            rebate,
+            r,
+            q,
+            sigma,
+            t_days,
+        ))
+    }
+
+    #[cfg(not(feature = "build-ql"))]
+    #[allow(clippy::too_many_arguments)]
+    pub fn price_double_barrier(
+        _kind: QlOptionType,
+        _is_knock_out: bool,
+        _spot: f64,
+        _strike: f64,
+        _lower_barrier: f64,
+        _upper_barrier: f64,
+        _rebate: f64,
+        _r: f64,
+        _q: f64,
+        _sigma: f64,
+        _t_days: i32,
+    ) -> Result<f64, QlError> {
+        Err(QlError::NotInitialized)
+    }
 }
 
 // ── Per-thread QuantLib context (build-ql only) ──────────────────────────

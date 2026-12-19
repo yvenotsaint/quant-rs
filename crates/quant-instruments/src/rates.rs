@@ -446,3 +446,52 @@ impl Instrument for ForwardRateAgreement {
         ]
     }
 }
+
+/// Bermudan swaption exercisable on any date in `exercise_dates` into `underlying`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BermudanSwaption {
+    pub underlying: VanillaSwap,
+    /// Ascending exercise dates.
+    pub exercise_dates: Vec<NaiveDate>,
+    pub day_count: DayCountConvention,
+}
+
+impl Instrument for BermudanSwaption {
+    fn is_expired(&self, valuation_date: NaiveDate) -> bool {
+        self.exercise_dates
+            .last()
+            .map(|&d| valuation_date > d)
+            .unwrap_or(true)
+    }
+
+    fn market_dependencies(&self) -> Vec<MarketDep> {
+        self.underlying.market_dependencies()
+    }
+}
+
+/// Single call or put date on a [`CallableFixedRateBond`].
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct CallabilityEntry {
+    pub date: NaiveDate,
+    /// Clean call/put strike price (in same units as `bond.face`, e.g. `100.0`).
+    pub clean_price: f64,
+    /// `true` = issuer call (caps bond value); `false` = holder put (floors bond value).
+    pub is_call: bool,
+}
+
+/// Fixed-rate bond with embedded issuer call and/or holder put schedule.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CallableFixedRateBond {
+    pub bond: FixedRateBond,
+    pub callability: Vec<CallabilityEntry>,
+}
+
+impl Instrument for CallableFixedRateBond {
+    fn is_expired(&self, valuation_date: NaiveDate) -> bool {
+        self.bond.is_expired(valuation_date)
+    }
+
+    fn market_dependencies(&self) -> Vec<MarketDep> {
+        self.bond.market_dependencies()
+    }
+}
