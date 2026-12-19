@@ -29,7 +29,7 @@ pub fn cdo_tranche_pv(
     detachment: f64,
     maturity: f64,
     discount: impl Fn(f64) -> f64 + Copy,
-    _recovery: f64,
+    recovery: f64,
     premium_frequency: usize,
     n_paths: usize,
     seed: u64,
@@ -49,21 +49,27 @@ pub fn cdo_tranche_pv(
         let idio: Vec<f64> = names.iter().map(|_| normal.sample(&mut rng)).collect();
         let default_times = gaussian_copula_default_times(names, rho, m, &idio, maturity * 5.0);
 
-        let (tranche_loss_schedule, _) = compute_tranche_loss_schedule(
+        let tranche_loss_schedule = compute_tranche_loss_schedule(
             &default_times,
             notionals,
             total_notional,
             attachment,
             detachment,
+            recovery,
             maturity,
         );
 
-        // Protection leg: expected tranche loss discounted
-        let max_loss = tranche_loss_schedule
-            .iter()
-            .map(|(_, l)| *l)
-            .fold(0.0_f64, f64::max);
-        prot_sum += max_loss;
+        // Protection leg: discounted incremental tranche losses
+        let mut prot_path = 0.0;
+        let mut prev_loss = 0.0;
+        for &(t_ev, cum_tranche_loss) in &tranche_loss_schedule {
+            let delta_loss = cum_tranche_loss - prev_loss;
+            if delta_loss > 0.0 {
+                prot_path += delta_loss * discount(t_ev);
+                prev_loss = cum_tranche_loss;
+            }
+        }
+        prot_sum += prot_path;
 
         // Premium leg: annuity times remaining tranche notional
         let mut prem_path = 0.0;
@@ -105,21 +111,22 @@ fn compute_tranche_loss_schedule(
     total_notional: f64,
     attachment: f64,
     detachment: f64,
+    recovery: f64,
     max_t: f64,
-) -> (Vec<(f64, f64)>, Vec<f64>) {
+) -> Vec<(f64, f64)> {
     let mut events: Vec<(f64, usize)> = default_times
         .iter()
         .enumerate()
         .filter(|(_, t)| t.is_finite() && **t <= max_t)
         .map(|(i, &t)| (t, i))
         .collect();
-    events.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap());
+    events.sort_by(|a, b| a.0.total_cmp(&b.0));
 
     let mut cum_loss = 0.0;
     let mut schedule = vec![(0.0, 0.0)];
 
     for (t, name_idx) in events {
-        let lgd = (1.0 - 0.4) * notionals[name_idx]; // 1-R
+        let lgd = (1.0 - recovery) * notionals[name_idx];
         cum_loss += lgd;
         let loss_frac = cum_loss / total_notional;
         let tranche_loss = (loss_frac - attachment)
@@ -127,7 +134,7 @@ fn compute_tranche_loss_schedule(
             .min(detachment - attachment);
         schedule.push((t, tranche_loss));
     }
-    (schedule, vec![])
+    schedule
 }
 
 fn tranche_loss_at_time(schedule: &[(f64, f64)], t: f64) -> f64 {
@@ -140,6 +147,75 @@ fn tranche_loss_at_time(schedule: &[(f64, f64)], t: f64) -> f64 {
         }
     }
     loss
+}
+
+/// Semi-analytic Large Homogeneous Portfolio (LHP / Vasicek) CDO tranche pricer
+/// matching QuantLib's `GaussianLHPLossModel` (zero MC noise, microsecond speed).
+///
+/// Returns `(protection_leg_pv, premium_leg_annuity)` for tranche `[attachment, detachment]`.
+#[allow(clippy::too_many_arguments)]
+pub fn cdo_tranche_pv_lhp(
+    hazard: &HazardCurve,
+    rho: f64,
+    attachment: f64,
+    detachment: f64,
+    maturity: f64,
+    discount: impl Fn(f64) -> f64,
+    recovery: f64,
+    premium_frequency: usize,
+) -> (f64, f64) {
+    let tranche_size = (detachment - attachment).max(0.0);
+    if tranche_size <= 0.0 || maturity <= 0.0 {
+        return (0.0, 0.0);
+    }
+    let lgd = (1.0 - recovery).max(1e-12);
+    let rho_c = rho.clamp(1e-6, 1.0 - 1e-6);
+    let sqrt_rho = rho_c.sqrt();
+    let sqrt_1mr = (1.0 - rho_c).sqrt();
+
+    // 64-point midpoint quadrature over M in [-6.5, 6.5] (accuracy < 1e-10)
+    const N_QUAD: usize = 64;
+    const M_MAX: f64 = 6.5;
+    let dm = (2.0 * M_MAX) / N_QUAD as f64;
+    let inv_sqrt_2pi = 1.0 / (2.0 * std::f64::consts::PI).sqrt();
+
+    let expected_tranche_loss = |t: f64| -> f64 {
+        let pd = (1.0 - hazard.survival(t)).clamp(1e-15, 1.0 - 1e-15);
+        let c_t = crate::inv_norm_cdf(pd);
+        let mut etl = 0.0;
+        for q in 0..N_QUAD {
+            let m = -M_MAX + (q as f64 + 0.5) * dm;
+            let weight = (-0.5 * m * m).exp() * inv_sqrt_2pi * dm;
+            let cond_pd = crate::norm_cdf((c_t - sqrt_rho * m) / sqrt_1mr);
+            let port_loss = lgd * cond_pd;
+            let tl = (port_loss - attachment).max(0.0).min(tranche_size);
+            etl += weight * tl;
+        }
+        etl
+    };
+
+    let freq = premium_frequency.max(1);
+    let n_steps = ((maturity * freq as f64).round() as usize).max(1);
+    let dt = maturity / n_steps as f64;
+
+    let mut prot_pv = 0.0;
+    let mut prem_ann = 0.0;
+    let mut prev_etl = 0.0;
+    for k in 1..=n_steps {
+        let t_prev = (k - 1) as f64 * dt;
+        let t_curr = k as f64 * dt;
+        let t_mid = 0.5 * (t_prev + t_curr);
+        let etl = expected_tranche_loss(t_curr);
+        let delta_etl = (etl - prev_etl).max(0.0);
+
+        prot_pv += delta_etl * discount(t_mid);
+        let rem_curr = (tranche_size - etl).max(0.0);
+        // Scheduled coupon on surviving tranche notional + midpoint accrual-on-default
+        prem_ann += dt * rem_curr * discount(t_curr) + 0.5 * dt * delta_etl * discount(t_mid);
+        prev_etl = etl;
+    }
+
+    (prot_pv, prem_ann)
 }
 
 #[cfg(test)]

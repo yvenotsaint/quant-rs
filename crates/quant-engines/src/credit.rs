@@ -3,12 +3,11 @@
 use payoff_dsl::PricePath;
 use quant_credit::cds_pv;
 use quant_instruments::{
-    CreditDefaultSwap, EngineError, Instrument, PricingEngine, PricingResult, ProtectionSide,
-    StructuredNote,
+    CdsOption, CreditDefaultSwap, EngineError, Instrument, PricingEngine, PricingResult,
+    ProtectionSide, StructuredNote, SyntheticCdo,
 };
 use quant_market::MarketContext;
 use quant_mc::euler_maruyama::GbmPathParams;
-use quant_mc::multi_asset::correlated_gbm_paths;
 
 /// Midpoint hazard-rate CDS pricing engine wrapping `quant_credit::cds_pv`.
 #[derive(Debug, Clone, Copy, Default)]
@@ -27,6 +26,7 @@ impl PricingEngine<CreditDefaultSwap> for MidpointCdsEngine {
         let disc = ctx.curve(&cds.discount_curve_id)?;
         let hazard = ctx.hazard_curve(&cds.hazard_curve_id)?;
 
+        let freq = cds.premium_frequency.max(1);
         // `cds_pv` returns protection_leg - spread * premium_leg for unit notional.
         let unit_buyer_pv = cds_pv(
             hazard,
@@ -34,13 +34,95 @@ impl PricingEngine<CreditDefaultSwap> for MidpointCdsEngine {
             cds.running_spread,
             tenor,
             cds.recovery_rate,
-            cds.premium_frequency.max(1),
+            freq,
         );
+        // Extract protection leg (s = 0) and unit risky annuity (s = 0 vs s = 1)
+        let unit_prot = cds_pv(hazard, |t| disc.zero_rate(t), 0.0, tenor, cds.recovery_rate, freq);
+        let unit_pv_at_1 = cds_pv(hazard, |t| disc.zero_rate(t), 1.0, tenor, cds.recovery_rate, freq);
+        let unit_annuity = (unit_prot - unit_pv_at_1).max(0.0);
+        let fair_spread = if unit_annuity > 1e-12 {
+            unit_prot / unit_annuity
+        } else {
+            0.0
+        };
         let sign = match cds.side {
             ProtectionSide::Buyer => 1.0,
             ProtectionSide::Seller => -1.0,
         };
-        Ok(PricingResult::from_npv(sign * cds.notional * unit_buyer_pv))
+        Ok(PricingResult::from_npv(sign * cds.notional * unit_buyer_pv)
+            .with_result("fair_spread", fair_spread)
+            .with_result("protection_leg_npv", cds.notional * unit_prot)
+            .with_result(
+                "premium_leg_npv",
+                cds.notional * cds.running_spread * unit_annuity,
+            ))
+    }
+}
+
+/// ISDA 20th-IMM schedule Midpoint CDS engine matching QuantLib's `MidPointCdsEngine`
+/// with `DateGeneration::TwentiethIMM` and midpoint accrual-on-default.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct IsdaCdsEngine;
+
+impl PricingEngine<CreditDefaultSwap> for IsdaCdsEngine {
+    fn price(
+        &self,
+        cds: &CreditDefaultSwap,
+        ctx: &MarketContext,
+    ) -> Result<PricingResult, EngineError> {
+        let val = ctx.valuation_date();
+        if cds.is_expired(val) {
+            return Ok(PricingResult::from_npv(0.0));
+        }
+        let disc = ctx.curve(&cds.discount_curve_id)?;
+        let hazard = ctx.hazard_curve(&cds.hazard_curve_id)?;
+        let periods = pe_conventions::generate_imm_schedule(val, cds.maturity_date, cds.day_count)
+            .map_err(|e| EngineError::InvalidInput(e.to_string()))?;
+
+        let mut unit_prot = 0.0;
+        let mut unit_annuity = 0.0;
+        for p in &periods {
+            if p.payment_date <= val {
+                continue;
+            }
+            let start = p.accrual_start.max(val);
+            let end = p.accrual_end;
+            let days = (end - start).num_days();
+            let mid_date = start + chrono::Duration::days(days / 2);
+
+            let t_s = cds.day_count.year_fraction(val, start);
+            let t_e = cds.day_count.year_fraction(val, end);
+            let t_mid = cds.day_count.year_fraction(val, mid_date);
+            let tau = p.accrual_fraction;
+
+            let q_s = hazard.survival(t_s);
+            let q_e = hazard.survival(t_e);
+            let p_def = (q_s - q_e).max(0.0);
+
+            let df_e = disc.discount_factor(t_e);
+            let df_mid = disc.discount_factor(t_mid);
+
+            unit_prot += (1.0 - cds.recovery_rate) * p_def * df_mid;
+            unit_annuity += tau * q_e * df_e + 0.5 * tau * p_def * df_mid;
+        }
+
+        let fair_spread = if unit_annuity > 1e-12 {
+            unit_prot / unit_annuity
+        } else {
+            0.0
+        };
+        let unit_buyer_pv = unit_prot - cds.running_spread * unit_annuity;
+        let sign = match cds.side {
+            ProtectionSide::Buyer => 1.0,
+            ProtectionSide::Seller => -1.0,
+        };
+        Ok(PricingResult::from_npv(sign * cds.notional * unit_buyer_pv)
+            .with_result("fair_spread", fair_spread)
+            .with_result("protection_leg_npv", cds.notional * unit_prot)
+            .with_result(
+                "premium_leg_npv",
+                cds.notional * cds.running_spread * unit_annuity,
+            ))
     }
 }
 
@@ -89,6 +171,10 @@ impl PricingEngine<StructuredNote> for PayoffDslMcEngine {
             return Ok(PricingResult::from_npv(0.0));
         }
 
+        let mut future_dates = future_dates;
+        future_dates.sort_unstable();
+        future_dates.dedup();
+
         let obs_times: Vec<f64> = future_dates
             .iter()
             .map(|&d| note.day_count.year_fraction(val_date, d))
@@ -97,7 +183,9 @@ impl PricingEngine<StructuredNote> for PayoffDslMcEngine {
             .iter()
             .map(|&d| (d - val_date).num_days().max(0) as u32)
             .collect();
-        let t_mat = *obs_times.last().unwrap();
+        let Some(&t_mat) = obs_times.last() else {
+            return Ok(PricingResult::from_npv(0.0));
+        };
         let r_mat = disc.zero_rate(t_mat);
 
         let n_steps = obs_times.len().max(1);
@@ -135,8 +223,14 @@ impl PricingEngine<StructuredNote> for PayoffDslMcEngine {
                 .collect()
         };
 
-        let paths = correlated_gbm_paths(&asset_params, &corr, n_steps, self.paths, self.seed)
-            .map_err(|e| EngineError::Numerical(e.to_string()))?;
+        let paths = quant_mc::multi_asset::correlated_gbm_paths_on_grid(
+            &asset_params,
+            &corr,
+            &obs_times,
+            self.paths,
+            self.seed,
+        )
+        .map_err(|e| EngineError::Numerical(e.to_string()))?;
 
         let n_paths = paths.len() as f64;
         let mut sum = 0.0;
@@ -156,7 +250,8 @@ impl PricingEngine<StructuredNote> for PayoffDslMcEngine {
                 .map_err(|e| EngineError::Numerical(e.to_string()))?;
             let mut path_pv = 0.0;
             for cf in cfs {
-                let t_cf = cf.t as f64 / 365.0;
+                let cf_date = val_date + chrono::Duration::days(cf.t as i64);
+                let t_cf = note.day_count.year_fraction(val_date, cf_date);
                 path_pv += cf.amount * disc.discount_factor(t_cf);
             }
             sum += path_pv;
@@ -170,5 +265,132 @@ impl PricingEngine<StructuredNote> for PayoffDslMcEngine {
         Ok(PricingResult::from_npv(mean)
             .with_result("std_error", std_err)
             .with_result("paths", n_paths))
+    }
+}
+
+
+// ── Wave 6A & 6B Credit Engines ──────────────────────────────────────────────
+
+/// Semi-analytic Gaussian Large Homogeneous Portfolio (Vasicek LHP) engine for [`SyntheticCdo`].
+#[derive(Debug, Clone, Copy)]
+pub struct GaussianLhpCdoEngine {
+    pub quad_points: usize,
+}
+
+impl Default for GaussianLhpCdoEngine {
+    fn default() -> Self {
+        Self { quad_points: 64 }
+    }
+}
+
+impl PricingEngine<SyntheticCdo> for GaussianLhpCdoEngine {
+    fn price(&self, cdo: &SyntheticCdo, ctx: &MarketContext) -> Result<PricingResult, EngineError> {
+        let val_date = ctx.valuation_date();
+        if cdo.is_expired(val_date) {
+            return Ok(PricingResult::from_npv(0.0));
+        }
+        let tenor = cdo.day_count.year_fraction(val_date, cdo.maturity_date);
+        let disc = ctx.curve(&cdo.discount_curve_id)?;
+        let hazard = ctx.hazard_curve(&cdo.hazard_curve_id)?;
+        let (prot_pv, prem_annuity) = quant_credit::cdo::cdo_tranche_pv_lhp(
+            hazard,
+            cdo.correlation,
+            cdo.attachment,
+            cdo.detachment,
+            tenor,
+            |t| disc.discount_factor(t),
+            cdo.recovery_rate,
+            cdo.payment_frequency.max(1),
+        );
+        let pv_buyer = cdo.notional * (prot_pv - cdo.running_spread * prem_annuity);
+        let fair_spread = if prem_annuity > 1e-14 {
+            prot_pv / prem_annuity
+        } else {
+            0.0
+        };
+        let sign = match cdo.side {
+            ProtectionSide::Buyer => 1.0,
+            ProtectionSide::Seller => -1.0,
+        };
+        Ok(PricingResult::from_npv(sign * pv_buyer)
+            .with_result("fair_spread", fair_spread)
+            .with_result("protection_leg_pv", cdo.notional * prot_pv)
+            .with_result("premium_leg_annuity", cdo.notional * prem_annuity)
+            .with_result("tranche_width", cdo.detachment - cdo.attachment))
+    }
+}
+
+/// Black-76 CDS Option engine (QuantLib `BlackCdsOptionEngine`).
+///
+/// Prices a European option on a single-name CDS by computing the forward par CDS spread `s_fwd`,
+/// forward risky PV01 `RPV01_fwd`, optional front-end protection adjustment `FEP`
+/// (`(1 - R) * (1 - S(T_exp)) * DF(T_exp)` when `!knock_out_on_default`), and applying Black-76.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct BlackCdsOptionEngine;
+
+impl PricingEngine<CdsOption> for BlackCdsOptionEngine {
+    fn price(&self, opt: &CdsOption, ctx: &MarketContext) -> Result<PricingResult, EngineError> {
+        let val_date = ctx.valuation_date();
+        if opt.is_expired(val_date) {
+            return Ok(PricingResult::from_npv(0.0));
+        }
+        let t_exp = opt.day_count.year_fraction(val_date, opt.option_expiry);
+        let t_mat = opt.day_count.year_fraction(val_date, opt.cds_maturity);
+        if t_exp <= 0.0 || t_mat <= t_exp {
+            return Err(EngineError::InvalidInput(
+                "cds_maturity must be strictly after option_expiry".into(),
+            ));
+        }
+        let disc = ctx.curve(&opt.discount_curve_id)?;
+        let hazard = ctx.hazard_curve(&opt.hazard_curve_id)?;
+        let vol_surf = ctx.vol_surface(&opt.vol_surface_id)?;
+
+        let freq = opt.payment_frequency.max(1);
+        let dt = 1.0 / freq as f64;
+        let n_steps = ((t_mat - t_exp) * freq as f64).round().max(1.0) as usize;
+        let step_dt = (t_mat - t_exp) / n_steps as f64;
+
+        // Forward risky PV01 and forward protection leg PV (as of valuation date)
+        let mut rpv01 = 0.0;
+        let mut prot_pv = 0.0;
+        let lgd = 1.0 - opt.recovery_rate;
+        let mut t_prev = t_exp;
+        let mut s_prev = hazard.survival(t_exp);
+        for k in 1..=n_steps {
+            let t_curr = t_exp + k as f64 * step_dt;
+            let s_curr = hazard.survival(t_curr);
+            let df_curr = disc.discount_factor(t_curr);
+            let df_mid = disc.discount_factor(0.5 * (t_prev + t_curr));
+            rpv01 += step_dt * s_curr * df_curr + 0.5 * step_dt * (s_prev - s_curr) * df_mid;
+            prot_pv += lgd * (s_prev - s_curr) * df_mid;
+            t_prev = t_curr;
+            s_prev = s_curr;
+        }
+        if rpv01 <= 1e-14 {
+            return Ok(PricingResult::from_npv(0.0));
+        }
+
+        let df_exp = disc.discount_factor(t_exp);
+        let s_exp = hazard.survival(t_exp);
+        let fep = if opt.knock_out_on_default {
+            0.0
+        } else {
+            lgd * (1.0 - s_exp) * df_exp
+        };
+        let fwd_spread = (prot_pv + fep) / rpv01;
+        let sigma = vol_surf.implied_vol(opt.strike_spread, t_exp);
+        let kind = match opt.side {
+            ProtectionSide::Buyer => quant_models::OptionKind::Call,
+            ProtectionSide::Seller => quant_models::OptionKind::Put,
+        };
+        // Discounting is already embedded in `rpv01`, so pass `r = 0.0` to Black-76.
+        let b76 = quant_models::black_76(kind, fwd_spread, opt.strike_spread, 0.0, sigma, t_exp)?;
+        let npv = opt.notional * rpv01 * b76.price;
+        let _ = dt;
+
+        Ok(PricingResult::from_npv(npv)
+            .with_result("forward_spread", fwd_spread)
+            .with_result("risky_pv01", rpv01)
+            .with_result("front_end_protection", fep))
     }
 }

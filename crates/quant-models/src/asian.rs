@@ -1,7 +1,7 @@
-//! Asian option pricing via moment-matching approximations.
+//! Asian option pricing via moment-matching approximations and closed-form geometric average.
 //!
-//! Turnbull-Wakeman for arithmetic average, and closed-form for
-//! geometric average.
+//! Turnbull-Wakeman for arithmetic average, and Kemna-Vorst closed-form for
+//! continuous geometric average (matching QuantLib `AnalyticContinuousGeometricAveragePriceAsianEngine`).
 
 use crate::{norm_cdf, ModelError};
 
@@ -35,7 +35,7 @@ fn tw_moments(spot: f64, r: f64, q: f64, sigma: f64, t_start: f64, t_end: f64) -
             (a * t_start).exp() * ((b * t_end).exp() - (b * t_start).exp()) / b
         };
 
-        c / (a) * (term1 - term2)
+        c / a * (term1 - term2)
     };
 
     (m1, m2)
@@ -43,8 +43,7 @@ fn tw_moments(spot: f64, r: f64, q: f64, sigma: f64, t_start: f64, t_end: f64) -
 
 /// Arithmetic-average Asian call via Turnbull-Wakeman moment matching.
 ///
-/// `t_avg_start` is the time (in years) when averaging begins (0 for
-/// a full-path average).
+/// `t_avg_start` is the time (in years) when averaging begins (0 for a full-path average).
 pub fn asian_arithmetic_call_turnbull_wakeman(
     spot: f64,
     strike: f64,
@@ -70,15 +69,16 @@ pub fn asian_arithmetic_call_turnbull_wakeman(
         return Ok((m1 - strike).max(0.0) * (-r * t).exp());
     }
 
-    let sigma_a = ((m2 / (m1 * m1)).ln() / t).max(0.0).sqrt();
-    let r_a = (m1 / spot).ln() / t + 0.5 * sigma_a * sigma_a;
+    // Black-76 on the matched lognormal forward M1 with variance ln(M2 / M1^2)
+    let var_a = (m2 / (m1 * m1)).ln().max(0.0);
+    let std_a = var_a.sqrt();
 
-    if sigma_a < 1e-12 {
+    if std_a < 1e-12 {
         return Ok((m1 - strike).max(0.0) * (-r * t).exp());
     }
 
-    let d1 = ((m1 / strike).ln() + (r_a + 0.5 * sigma_a * sigma_a) * t) / (sigma_a * t.sqrt());
-    let d2 = d1 - sigma_a * t.sqrt();
+    let d1 = ((m1 / strike).ln() + 0.5 * var_a) / std_a;
+    let d2 = d1 - std_a;
 
     let df = (-r * t).exp();
     Ok(df * (m1 * norm_cdf(d1) - strike * norm_cdf(d2)))
@@ -110,21 +110,21 @@ pub fn asian_arithmetic_put_turnbull_wakeman(
         return Ok((strike - m1).max(0.0) * (-r * t).exp());
     }
 
-    let sigma_a = ((m2 / (m1 * m1)).ln() / t).max(0.0).sqrt();
-    let r_a = (m1 / spot).ln() / t + 0.5 * sigma_a * sigma_a;
+    let var_a = (m2 / (m1 * m1)).ln().max(0.0);
+    let std_a = var_a.sqrt();
 
-    if sigma_a < 1e-12 {
+    if std_a < 1e-12 {
         return Ok((strike - m1).max(0.0) * (-r * t).exp());
     }
 
-    let d1 = ((m1 / strike).ln() + (r_a + 0.5 * sigma_a * sigma_a) * t) / (sigma_a * t.sqrt());
-    let d2 = d1 - sigma_a * t.sqrt();
+    let d1 = ((m1 / strike).ln() + 0.5 * var_a) / std_a;
+    let d2 = d1 - std_a;
 
     let df = (-r * t).exp();
     Ok(df * (strike * norm_cdf(-d2) - m1 * norm_cdf(-d1)))
 }
 
-/// Geometric-average Asian call (closed-form).
+/// Continuous geometric-average Asian call (Kemna-Vorst closed-form).
 pub fn asian_geometric_call(
     spot: f64,
     strike: f64,
@@ -140,18 +140,50 @@ pub fn asian_geometric_call(
         return Ok((spot - strike).max(0.0));
     }
     if sigma <= 0.0 {
-        return Ok((spot * (-q * t / 2.0).exp() - strike).max(0.0) * (-r * t).exp());
+        let fwd_g = spot * (0.5 * (r - q) * t).exp();
+        return Ok((fwd_g - strike).max(0.0) * (-r * t).exp());
     }
 
     let sigma_g = sigma / 3.0_f64.sqrt();
-    let q_g = 0.5 * (r + q + sigma * sigma / 6.0);
+    let b_g = 0.5 * (r - q - sigma * sigma / 6.0);
+    let std_g = sigma_g * t.sqrt();
 
-    let d1 =
-        ((spot / strike).ln() + (r - q_g + 0.5 * sigma_g * sigma_g) * t) / (sigma_g * t.sqrt());
-    let d2 = d1 - sigma_g * t.sqrt();
+    let d1 = ((spot / strike).ln() + (b_g + 0.5 * sigma_g * sigma_g) * t) / std_g;
+    let d2 = d1 - std_g;
 
     let df = (-r * t).exp();
-    Ok(df * (spot * (-q_g * t).exp() * norm_cdf(d1) - strike * norm_cdf(d2)))
+    Ok(df * (spot * (b_g * t).exp() * norm_cdf(d1) - strike * norm_cdf(d2)))
+}
+
+/// Continuous geometric-average Asian put (Kemna-Vorst closed-form).
+pub fn asian_geometric_put(
+    spot: f64,
+    strike: f64,
+    r: f64,
+    q: f64,
+    sigma: f64,
+    t: f64,
+) -> Result<f64, ModelError> {
+    if spot <= 0.0 || strike <= 0.0 {
+        return Err(ModelError::BadInput);
+    }
+    if t <= 0.0 {
+        return Ok((strike - spot).max(0.0));
+    }
+    if sigma <= 0.0 {
+        let fwd_g = spot * (0.5 * (r - q) * t).exp();
+        return Ok((strike - fwd_g).max(0.0) * (-r * t).exp());
+    }
+
+    let sigma_g = sigma / 3.0_f64.sqrt();
+    let b_g = 0.5 * (r - q - sigma * sigma / 6.0);
+    let std_g = sigma_g * t.sqrt();
+
+    let d1 = ((spot / strike).ln() + (b_g + 0.5 * sigma_g * sigma_g) * t) / std_g;
+    let d2 = d1 - std_g;
+
+    let df = (-r * t).exp();
+    Ok(df * (strike * norm_cdf(-d2) - spot * (b_g * t).exp() * norm_cdf(-d1)))
 }
 
 #[cfg(test)]
@@ -160,43 +192,35 @@ mod tests {
     use crate::{black_scholes, OptionKind};
 
     #[test]
-    fn geometric_asian_call_non_negative() {
-        let p = asian_geometric_call(100.0, 100.0, 0.05, 0.02, 0.2, 1.0).unwrap();
-        assert!(p >= 0.0);
+    fn geometric_asian_call_and_put_parity() {
+        let c = asian_geometric_call(100.0, 100.0, 0.05, 0.02, 0.2, 1.0).unwrap();
+        let p = asian_geometric_put(100.0, 100.0, 0.05, 0.02, 0.2, 1.0).unwrap();
+        let b_g: f64 = 0.5 * (0.05 - 0.02 - 0.04 / 6.0);
+        let parity = (-0.05_f64).exp() * (100.0 * b_g.exp() - 100.0);
+        assert!((c - p - parity).abs() < 1e-12);
     }
 
     #[test]
-    fn arithmetic_asian_call_non_negative() {
-        let p = asian_arithmetic_call_turnbull_wakeman(100.0, 100.0, 0.05, 0.02, 0.2, 1.0, 0.0)
+    fn arithmetic_asian_put_call_parity() {
+        let c = asian_arithmetic_call_turnbull_wakeman(100.0, 100.0, 0.05, 0.02, 0.2, 1.0, 0.0)
             .unwrap();
-        assert!(p >= 0.0, "got {p}");
+        let p = asian_arithmetic_put_turnbull_wakeman(100.0, 100.0, 0.05, 0.02, 0.2, 1.0, 0.0)
+            .unwrap();
+        let (m1, _) = tw_moments(100.0, 0.05, 0.02, 0.2, 0.0, 1.0);
+        let parity = (-0.05_f64).exp() * (m1 - 100.0);
+        assert!((c - p - parity).abs() < 1e-12);
     }
 
     #[test]
-    fn asian_geometric_le_vanilla() {
-        let asian = asian_geometric_call(100.0, 100.0, 0.05, 0.0, 0.2, 1.0).unwrap();
-        let vanilla = black_scholes(OptionKind::Call, 100.0, 100.0, 0.05, 0.0, 0.2, 1.0)
-            .unwrap()
-            .price;
-        assert!(asian <= vanilla + 1e-10);
-    }
-
-    #[test]
-    fn arithmetic_asian_put_non_negative() {
-        let p =
-            asian_arithmetic_put_turnbull_wakeman(100.0, 100.0, 0.05, 0.02, 0.2, 1.0, 0.0).unwrap();
-        assert!(p >= 0.0, "got {p}");
-    }
-
-    #[test]
-    fn arithmetic_asian_call_le_geometric() {
-        let arithmetic =
+    fn asian_geometric_le_arithmetic_le_vanilla() {
+        let geo = asian_geometric_call(100.0, 100.0, 0.05, 0.02, 0.2, 1.0).unwrap();
+        let arith =
             asian_arithmetic_call_turnbull_wakeman(100.0, 100.0, 0.05, 0.02, 0.2, 1.0, 0.0)
                 .unwrap();
-        let geometric = asian_geometric_call(100.0, 100.0, 0.05, 0.02, 0.2, 1.0).unwrap();
-        assert!(
-            arithmetic >= geometric - 1e-6,
-            "arithmetic={arithmetic} geometric={geometric}"
-        );
+        let vanilla = black_scholes(OptionKind::Call, 100.0, 100.0, 0.05, 0.02, 0.2, 1.0)
+            .unwrap()
+            .price;
+        assert!(geo <= arith + 1e-10, "geo={geo} arith={arith}");
+        assert!(arith <= vanilla + 1e-10, "arith={arith} vanilla={vanilla}");
     }
 }

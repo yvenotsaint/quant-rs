@@ -58,6 +58,7 @@ pub fn calibrate_svi(input: &SviCalibInput) -> Result<SviCalibResult, SurfaceErr
         .sum::<f64>()
         / input.market_vols.len() as f64;
 
+    // Full-rank 5D simplex requires n + 1 = 6 vertices
     let initial = [
         SviParams {
             a: avg_var * 0.5,
@@ -87,6 +88,20 @@ pub fn calibrate_svi(input: &SviCalibInput) -> Result<SviCalibResult, SurfaceErr
             m: 0.0,
             sigma: 0.25,
         },
+        SviParams {
+            a: avg_var * 0.6,
+            b: 0.12,
+            rho: -0.4,
+            m: 0.03,
+            sigma: 0.18,
+        },
+        SviParams {
+            a: avg_var * 0.45,
+            b: 0.20,
+            rho: 0.2,
+            m: -0.03,
+            sigma: 0.35,
+        },
     ];
 
     let mut vertices: Vec<(SviParams, f64)> = initial
@@ -100,7 +115,7 @@ pub fn calibrate_svi(input: &SviCalibInput) -> Result<SviCalibResult, SurfaceErr
     let max_iter = 3000;
 
     for _ in 0..max_iter {
-        vertices.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap());
+        vertices.sort_by(|a, b| a.1.total_cmp(&b.1));
 
         let n = vertices.len();
         let worst_idx = n - 1;
@@ -180,7 +195,7 @@ pub fn calibrate_svi(input: &SviCalibInput) -> Result<SviCalibResult, SurfaceErr
 
         let spread = {
             let f_best = vertices[0].1;
-            let f_worst = vertices.last().unwrap().1;
+            let f_worst = vertices[worst_idx].1;
             (f_worst - f_best).abs()
         };
         if spread < 1e-14 {
@@ -188,7 +203,7 @@ pub fn calibrate_svi(input: &SviCalibInput) -> Result<SviCalibResult, SurfaceErr
         }
     }
 
-    vertices.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap());
+    vertices.sort_by(|a, b| a.1.total_cmp(&b.1));
     let best = &vertices[0];
 
     Ok(SviCalibResult {

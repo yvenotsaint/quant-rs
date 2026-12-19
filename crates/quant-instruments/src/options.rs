@@ -23,7 +23,7 @@ pub struct EuropeanOption {
 
 impl Instrument for EuropeanOption {
     fn is_expired(&self, valuation_date: NaiveDate) -> bool {
-        valuation_date >= self.expiry
+        valuation_date > self.expiry
     }
 
     fn market_dependencies(&self) -> Vec<MarketDep> {
@@ -54,7 +54,7 @@ pub struct AmericanOption {
 
 impl Instrument for AmericanOption {
     fn is_expired(&self, valuation_date: NaiveDate) -> bool {
-        valuation_date >= self.expiry
+        valuation_date > self.expiry
     }
 
     fn market_dependencies(&self) -> Vec<MarketDep> {
@@ -97,7 +97,7 @@ pub struct BarrierOption {
 
 impl Instrument for BarrierOption {
     fn is_expired(&self, valuation_date: NaiveDate) -> bool {
-        valuation_date >= self.expiry
+        valuation_date > self.expiry
     }
 
     fn market_dependencies(&self) -> Vec<MarketDep> {
@@ -129,7 +129,238 @@ pub struct DigitalOption {
 
 impl Instrument for DigitalOption {
     fn is_expired(&self, valuation_date: NaiveDate) -> bool {
-        valuation_date >= self.expiry
+        valuation_date > self.expiry
+    }
+
+    fn market_dependencies(&self) -> Vec<MarketDep> {
+        let mut deps = vec![
+            MarketDep::Spot(self.spot_id.clone()),
+            MarketDep::Curve(self.discount_curve_id.clone()),
+            MarketDep::VolSurface(self.vol_surface_id.clone()),
+        ];
+        if let Some(q) = &self.dividend_curve_id {
+            deps.push(MarketDep::Curve(q.clone()));
+        }
+        deps
+    }
+}
+
+
+/// Averaging type for [`AsianOption`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AsianAveragingKind {
+    Geometric,
+    Arithmetic,
+}
+
+/// Average-rate Asian option contract (continuous or discrete averaging).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AsianOption {
+    pub kind: OptionKind,
+    pub averaging: AsianAveragingKind,
+    pub strike: f64,
+    pub expiry: NaiveDate,
+    /// `None` = continuous averaging; `Some(n)` = `n` equally spaced discrete fixings.
+    pub n_fixings: Option<usize>,
+    pub day_count: DayCountConvention,
+    pub spot_id: SpotId,
+    pub discount_curve_id: CurveId,
+    pub dividend_curve_id: Option<CurveId>,
+    pub vol_surface_id: VolSurfaceId,
+}
+
+impl Instrument for AsianOption {
+    fn is_expired(&self, valuation_date: NaiveDate) -> bool {
+        valuation_date > self.expiry
+    }
+
+    fn market_dependencies(&self) -> Vec<MarketDep> {
+        let mut deps = vec![
+            MarketDep::Spot(self.spot_id.clone()),
+            MarketDep::Curve(self.discount_curve_id.clone()),
+            MarketDep::VolSurface(self.vol_surface_id.clone()),
+        ];
+        if let Some(q) = &self.dividend_curve_id {
+            deps.push(MarketDep::Curve(q.clone()));
+        }
+        deps
+    }
+}
+
+/// Strike convention for [`LookbackOption`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum LookbackStrikeKind {
+    /// Fixed strike: call pays `max(S_max - K, 0)`, put pays `max(K - S_min, 0)`.
+    Fixed,
+    /// Floating strike: call pays `S_T - S_min`, put pays `S_max - S_T`.
+    Floating,
+}
+
+/// Continuous lookback option contract (fixed or floating strike).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LookbackOption {
+    pub kind: OptionKind,
+    pub strike_kind: LookbackStrikeKind,
+    /// Fixed strike (ignored for `LookbackStrikeKind::Floating`).
+    pub strike: f64,
+    /// Observed running extremum (`S_min` for floating call / fixed put; `S_max` for floating put / fixed call).
+    /// `None` defaults to current spot.
+    pub observed_extremum: Option<f64>,
+    pub expiry: NaiveDate,
+    pub day_count: DayCountConvention,
+    pub spot_id: SpotId,
+    pub discount_curve_id: CurveId,
+    pub dividend_curve_id: Option<CurveId>,
+    pub vol_surface_id: VolSurfaceId,
+}
+
+impl Instrument for LookbackOption {
+    fn is_expired(&self, valuation_date: NaiveDate) -> bool {
+        valuation_date > self.expiry
+    }
+
+    fn market_dependencies(&self) -> Vec<MarketDep> {
+        let mut deps = vec![
+            MarketDep::Spot(self.spot_id.clone()),
+            MarketDep::Curve(self.discount_curve_id.clone()),
+            MarketDep::VolSurface(self.vol_surface_id.clone()),
+        ];
+        if let Some(q) = &self.dividend_curve_id {
+            deps.push(MarketDep::Curve(q.clone()));
+        }
+        deps
+    }
+}
+
+/// Variance swap contract (`notional * (realized_var - strike_var)` discounted to valuation date).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct VarianceSwap {
+    /// Variance notional (`N_var`).
+    pub notional: f64,
+    /// Contracted variance strike (`K_var = K_vol^2`).
+    pub strike_variance: f64,
+    pub maturity: NaiveDate,
+    pub day_count: DayCountConvention,
+    pub spot_id: SpotId,
+    pub discount_curve_id: CurveId,
+    pub dividend_curve_id: Option<CurveId>,
+    pub vol_surface_id: VolSurfaceId,
+}
+
+impl Instrument for VarianceSwap {
+    fn is_expired(&self, valuation_date: NaiveDate) -> bool {
+        valuation_date > self.maturity
+    }
+
+    fn market_dependencies(&self) -> Vec<MarketDep> {
+        let mut deps = vec![
+            MarketDep::Spot(self.spot_id.clone()),
+            MarketDep::Curve(self.discount_curve_id.clone()),
+            MarketDep::VolSurface(self.vol_surface_id.clone()),
+        ];
+        if let Some(q) = &self.dividend_curve_id {
+            deps.push(MarketDep::Curve(q.clone()));
+        }
+        deps
+    }
+}
+
+/// Coin-margined, coin-settled European inverse option (e.g. OKX / Deribit / Bybit `BTC-USD`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct InverseOption {
+    pub kind: OptionKind,
+    pub strike: f64,
+    pub expiry: NaiveDate,
+    pub contract_size: f64,
+    pub quantity: f64,
+    pub day_count: DayCountConvention,
+    pub spot_id: SpotId,
+    /// Optional expiry forward handle; if `None`, uses `spot_id`.
+    pub forward_id: Option<SpotId>,
+    /// Optional coin discounting curve (staking/borrow yield); if `None`, uses `r_coin = 0.0`.
+    pub coin_discount_curve_id: Option<CurveId>,
+    pub vol_surface_id: VolSurfaceId,
+}
+
+impl Instrument for InverseOption {
+    fn is_expired(&self, valuation_date: NaiveDate) -> bool {
+        valuation_date > self.expiry
+    }
+
+    fn market_dependencies(&self) -> Vec<MarketDep> {
+        let mut deps = vec![
+            MarketDep::Spot(self.spot_id.clone()),
+            MarketDep::VolSurface(self.vol_surface_id.clone()),
+        ];
+        if let Some(f) = &self.forward_id {
+            deps.push(MarketDep::Spot(f.clone()));
+        }
+        if let Some(c) = &self.coin_discount_curve_id {
+            deps.push(MarketDep::Curve(c.clone()));
+        }
+        deps
+    }
+}
+
+/// Quanto European vanilla option paying in domestic currency at fixed `fx_rate` (domestic per foreign).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct QuantoVanillaOption {
+    pub kind: OptionKind,
+    pub strike: f64,
+    /// Fixed exchange rate (domestic per foreign) embedded in the quanto payoff.
+    pub fx_rate: f64,
+    /// Spot–FX correlation `rho(S, FX_dom_per_for)` in `[-1, 1]`.
+    pub correlation: f64,
+    pub expiry: NaiveDate,
+    pub day_count: DayCountConvention,
+    pub spot_id: SpotId,
+    pub domestic_curve_id: CurveId,
+    pub foreign_curve_id: CurveId,
+    pub dividend_curve_id: Option<CurveId>,
+    pub vol_surface_id: VolSurfaceId,
+    pub fx_vol_surface_id: VolSurfaceId,
+}
+
+impl Instrument for QuantoVanillaOption {
+    fn is_expired(&self, valuation_date: NaiveDate) -> bool {
+        valuation_date > self.expiry
+    }
+
+    fn market_dependencies(&self) -> Vec<MarketDep> {
+        let mut deps = vec![
+            MarketDep::Spot(self.spot_id.clone()),
+            MarketDep::Curve(self.domestic_curve_id.clone()),
+            MarketDep::Curve(self.foreign_curve_id.clone()),
+            MarketDep::VolSurface(self.vol_surface_id.clone()),
+            MarketDep::VolSurface(self.fx_vol_surface_id.clone()),
+        ];
+        if let Some(q) = &self.dividend_curve_id {
+            deps.push(MarketDep::Curve(q.clone()));
+        }
+        deps
+    }
+}
+
+/// Continuous double-barrier European option contract (`lower_barrier < upper_barrier`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DoubleBarrierOption {
+    pub kind: OptionKind,
+    pub barrier_kind: quant_models::double_barrier::DoubleBarrierKind,
+    pub strike: f64,
+    pub lower_barrier: f64,
+    pub upper_barrier: f64,
+    pub rebate: f64,
+    pub expiry: NaiveDate,
+    pub day_count: DayCountConvention,
+    pub spot_id: SpotId,
+    pub discount_curve_id: CurveId,
+    pub dividend_curve_id: Option<CurveId>,
+    pub vol_surface_id: VolSurfaceId,
+}
+
+impl Instrument for DoubleBarrierOption {
+    fn is_expired(&self, valuation_date: NaiveDate) -> bool {
+        valuation_date > self.expiry
     }
 
     fn market_dependencies(&self) -> Vec<MarketDep> {

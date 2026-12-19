@@ -342,3 +342,156 @@ impl Instrument for Swaption {
         deps
     }
 }
+
+/// Interest-rate cap or floor kind.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CapFloorKind {
+    Cap,
+    Floor,
+}
+
+/// Interest-rate Cap or Floor (strip of caplets / floorlets over a floating schedule).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CapFloor {
+    pub kind: CapFloorKind,
+    pub notional: f64,
+    pub strike: f64,
+    pub day_count: DayCountConvention,
+    pub discount_curve_id: CurveId,
+    pub vol_surface_id: VolSurfaceId,
+    pub index: IndexSpec,
+    pub leg: Leg,
+}
+
+impl CapFloor {
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_schedule(
+        kind: CapFloorKind,
+        effective: NaiveDate,
+        termination: NaiveDate,
+        notional: f64,
+        strike: f64,
+        frequency: Frequency,
+        calendar: FinancialCalendar,
+        roll: RollConvention,
+        day_count: DayCountConvention,
+        index: IndexSpec,
+        discount_curve_id: impl Into<CurveId>,
+        vol_surface_id: impl Into<VolSurfaceId>,
+    ) -> Result<Self, ConventionError> {
+        let leg = generate_floating_leg(
+            effective,
+            termination,
+            notional,
+            0.0,
+            index.clone(),
+            frequency,
+            calendar,
+            roll,
+            day_count,
+            StubRule::ShortInitial,
+            0,
+        )?;
+        Ok(Self {
+            kind,
+            notional,
+            strike,
+            day_count,
+            discount_curve_id: discount_curve_id.into(),
+            vol_surface_id: vol_surface_id.into(),
+            index,
+            leg,
+        })
+    }
+}
+
+impl Instrument for CapFloor {
+    fn is_expired(&self, valuation_date: NaiveDate) -> bool {
+        self.leg.iter().all(|cf| cf.payment_date() <= valuation_date)
+    }
+
+    fn market_dependencies(&self) -> Vec<MarketDep> {
+        vec![
+            MarketDep::Curve(self.discount_curve_id.clone()),
+            MarketDep::Curve(self.index.forward_curve_id.clone()),
+            MarketDep::VolSurface(self.vol_surface_id.clone()),
+        ]
+    }
+}
+
+
+/// Forward Rate Agreement (FRA) on a forward rate over `[start_date, end_date]`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ForwardRateAgreement {
+    /// `true` = long FRA (pays fixed `strike_rate`, receives floating forward rate).
+    pub is_long: bool,
+    pub notional: f64,
+    pub strike_rate: f64,
+    pub start_date: NaiveDate,
+    pub end_date: NaiveDate,
+    pub day_count: DayCountConvention,
+    pub discount_curve_id: CurveId,
+    pub forward_curve_id: CurveId,
+}
+
+impl Instrument for ForwardRateAgreement {
+    fn is_expired(&self, valuation_date: NaiveDate) -> bool {
+        valuation_date >= self.end_date
+    }
+
+    fn market_dependencies(&self) -> Vec<MarketDep> {
+        vec![
+            MarketDep::Curve(self.discount_curve_id.clone()),
+            MarketDep::Curve(self.forward_curve_id.clone()),
+        ]
+    }
+}
+
+/// Bermudan swaption exercisable on any date in `exercise_dates` into `underlying`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BermudanSwaption {
+    pub underlying: VanillaSwap,
+    /// Ascending exercise dates.
+    pub exercise_dates: Vec<NaiveDate>,
+    pub day_count: DayCountConvention,
+}
+
+impl Instrument for BermudanSwaption {
+    fn is_expired(&self, valuation_date: NaiveDate) -> bool {
+        self.exercise_dates
+            .last()
+            .map(|&d| valuation_date > d)
+            .unwrap_or(true)
+    }
+
+    fn market_dependencies(&self) -> Vec<MarketDep> {
+        self.underlying.market_dependencies()
+    }
+}
+
+/// Single call or put date on a [`CallableFixedRateBond`].
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct CallabilityEntry {
+    pub date: NaiveDate,
+    /// Clean call/put strike price (in same units as `bond.face`, e.g. `100.0`).
+    pub clean_price: f64,
+    /// `true` = issuer call (caps bond value); `false` = holder put (floors bond value).
+    pub is_call: bool,
+}
+
+/// Fixed-rate bond with embedded issuer call and/or holder put schedule.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CallableFixedRateBond {
+    pub bond: FixedRateBond,
+    pub callability: Vec<CallabilityEntry>,
+}
+
+impl Instrument for CallableFixedRateBond {
+    fn is_expired(&self, valuation_date: NaiveDate) -> bool {
+        self.bond.is_expired(valuation_date)
+    }
+
+    fn market_dependencies(&self) -> Vec<MarketDep> {
+        self.bond.market_dependencies()
+    }
+}

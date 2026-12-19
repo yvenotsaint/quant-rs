@@ -38,11 +38,12 @@ pub fn evaluate_phoenix_decoupled(
 
         if let Some(ac_bar) = autocall_triggers.get(idx).and_then(|o| *o) {
             if star_effect && star_triggered(path, &keys, t, star_barrier_pct, w)? {
-                return Ok(vec![Cashflow {
+                cashflows.push(Cashflow {
                     t,
                     amount: notional,
                     ccy: ccy.to_string(),
-                }]);
+                });
+                return Ok(cashflows);
             }
 
             let wo_ac = basket_performance(path, basket_op_autocall, &keys, t, w)?;

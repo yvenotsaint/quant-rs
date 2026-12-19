@@ -36,7 +36,7 @@ void ql_context_set_date(QlContextHandle& ctx, const QlDateHandle& d) {
 
 std::unique_ptr<QlQuoteHandle> ql_quote_new(double value) {
     auto h = std::make_unique<QlQuoteHandle>();
-    h->quote = std::make_shared<QuantLib::SimpleQuote>(value);
+    h->quote = QuantLib::ext::make_shared<QuantLib::SimpleQuote>(value);
     return h;
 }
 
@@ -55,6 +55,7 @@ std::unique_ptr<QlYtsHandle> ql_flat_forward(
         case 1: dc = QuantLib::Actual365Fixed(); break;
         case 2: dc = QuantLib::Thirty360(QuantLib::Thirty360::BondBasis); break;
         case 3: dc = QuantLib::ActualActual(QuantLib::ActualActual::ISDA); break;
+        case 4: dc = QuantLib::ActualActual(QuantLib::ActualActual::ISMA); break;
         default: dc = QuantLib::Actual365Fixed(); break;
     }
 
@@ -63,21 +64,24 @@ std::unique_ptr<QlYtsHandle> ql_flat_forward(
         case 0: comp = QuantLib::Simple; break;
         case 1: comp = QuantLib::Compounded; break;
         case 2: comp = QuantLib::Continuous; break;
+        case 3: comp = QuantLib::SimpleThenCompounded; break;
         default: comp = QuantLib::Continuous; break;
     }
 
     QuantLib::Frequency freq;
     switch (frequency) {
+        case 0: freq = QuantLib::Once; break;
         case 1: freq = QuantLib::Annual; break;
         case 2: freq = QuantLib::Semiannual; break;
         case 3: freq = QuantLib::Quarterly; break;
         case 4: freq = QuantLib::Monthly; break;
-        case 7: freq = QuantLib::Daily; break;
+        case 5: freq = QuantLib::Weekly; break;
+        case 6: freq = QuantLib::Daily; break;
         default: freq = QuantLib::Annual; break;
     }
 
-    auto quote = std::make_shared<QuantLib::SimpleQuote>(rate);
-    h->yts = std::make_shared<QuantLib::FlatForward>(
+    auto quote = QuantLib::ext::make_shared<QuantLib::SimpleQuote>(rate);
+    h->yts = QuantLib::ext::make_shared<QuantLib::FlatForward>(
         0, QuantLib::Calendar(),
         QuantLib::Handle<QuantLib::Quote>(quote),
         dc, comp, freq);
@@ -126,7 +130,7 @@ std::unique_ptr<QlYtsHandle> ql_piecewise_zero_curve(
     }
 
     auto h = std::make_unique<QlYtsHandle>();
-    auto curve = std::make_shared<QuantLib::ZeroCurve>(dates, yields, dc);
+    auto curve = QuantLib::ext::make_shared<QuantLib::ZeroCurve>(dates, yields, dc);
     curve->enableExtrapolation();
     h->yts = curve;
     return h;
@@ -160,8 +164,8 @@ std::unique_ptr<QlVtsHandle> ql_black_constant_vol(
         default: cal = QuantLib::NullCalendar(); break;
     }
 
-    auto quote = std::make_shared<QuantLib::SimpleQuote>(volatility);
-    h->vts = std::make_shared<QuantLib::BlackConstantVol>(
+    auto quote = QuantLib::ext::make_shared<QuantLib::SimpleQuote>(volatility);
+    h->vts = QuantLib::ext::make_shared<QuantLib::BlackConstantVol>(
         0, cal, QuantLib::Handle<QuantLib::Quote>(quote), dc);
 
     return h;
@@ -175,13 +179,13 @@ QlEuropeanResult ql_price_european(
         ? QuantLib::Option::Call : QuantLib::Option::Put;
 
     auto spot_handle = QuantLib::Handle<QuantLib::Quote>(
-        std::make_shared<QuantLib::SimpleQuote>(spot));
+        QuantLib::ext::make_shared<QuantLib::SimpleQuote>(spot));
 
     auto q_ts = QuantLib::Handle<QuantLib::YieldTermStructure>(
-        std::make_shared<QuantLib::FlatForward>(
+        QuantLib::ext::make_shared<QuantLib::FlatForward>(
             0, QuantLib::Calendar(),
             QuantLib::Handle<QuantLib::Quote>(
-                std::make_shared<QuantLib::SimpleQuote>(dividend_yield)),
+                QuantLib::ext::make_shared<QuantLib::SimpleQuote>(dividend_yield)),
             QuantLib::Actual365Fixed(), QuantLib::Continuous));
 
     auto process = QuantLib::ext::make_shared<QuantLib::BlackScholesMertonProcess>(
@@ -401,6 +405,304 @@ double ql_price_cds_midpoint(
     cds.setPricingEngine(
         QuantLib::ext::make_shared<QuantLib::MidPointCdsEngine>(hazard, recovery, disc));
     return cds.NPV();
+}
+
+double ql_price_american_bs2002(
+    int option_type, double spot, double strike, double r, double q,
+    double sigma, int t_days)
+{
+    QuantLib::Date today(1, QuantLib::January, 2026);
+    auto process = make_bsm_process(today, spot, r, q, sigma);
+    QuantLib::Option::Type type = (option_type == 0) ? QuantLib::Option::Call : QuantLib::Option::Put;
+    auto payoff = QuantLib::ext::make_shared<QuantLib::PlainVanillaPayoff>(type, strike);
+    auto exercise = QuantLib::ext::make_shared<QuantLib::AmericanExercise>(today, today + t_days);
+    QuantLib::VanillaOption opt(payoff, exercise);
+    opt.setPricingEngine(
+        QuantLib::ext::make_shared<QuantLib::BjerksundStenslandApproximationEngine>(process));
+    return opt.NPV();
+}
+
+QlSwapResult ql_price_vanilla_swap(
+    int val_y, int val_m, int val_d,
+    int tenor_years, double notional, double fixed_rate,
+    int fixed_freq, int float_freq, double flat_rate)
+{
+    QuantLib::Date val(static_cast<QuantLib::Day>(val_d), static_cast<QuantLib::Month>(val_m), static_cast<QuantLib::Year>(val_y));
+    QuantLib::Settings::instance().evaluationDate() = val;
+    auto dc = QuantLib::Actual365Fixed();
+    auto cal = QuantLib::NullCalendar();
+    QuantLib::Date mat = val + QuantLib::Period(tenor_years, QuantLib::Years);
+
+    auto freq_of = [](int f) {
+        if (f == 2) return QuantLib::Semiannual;
+        if (f == 4) return QuantLib::Quarterly;
+        if (f == 12) return QuantLib::Monthly;
+        return QuantLib::Annual;
+    };
+
+    QuantLib::Schedule fixed_sched(
+        val, mat, QuantLib::Period(freq_of(fixed_freq)), cal,
+        QuantLib::Unadjusted, QuantLib::Unadjusted,
+        QuantLib::DateGeneration::Forward, false);
+    QuantLib::Schedule float_sched(
+        val, mat, QuantLib::Period(freq_of(float_freq)), cal,
+        QuantLib::Unadjusted, QuantLib::Unadjusted,
+        QuantLib::DateGeneration::Forward, false);
+
+    auto disc = QuantLib::Handle<QuantLib::YieldTermStructure>(
+        QuantLib::ext::make_shared<QuantLib::FlatForward>(val, flat_rate, dc, QuantLib::Continuous));
+    auto ibor = QuantLib::ext::make_shared<QuantLib::IborIndex>(
+        "FlatIbor", QuantLib::Period(freq_of(float_freq)), 0,
+        QuantLib::USDCurrency(), cal, QuantLib::Unadjusted, false, dc, disc);
+
+    QuantLib::VanillaSwap swap(
+        QuantLib::Swap::Payer, notional, fixed_sched, fixed_rate, dc,
+        float_sched, ibor, 0.0, dc);
+    swap.setPricingEngine(QuantLib::ext::make_shared<QuantLib::DiscountingSwapEngine>(disc));
+
+    QlSwapResult res{};
+    res.npv = swap.NPV();
+    res.fair_rate = swap.fairRate();
+    return res;
+}
+
+double ql_price_swaption_black(
+    bool is_payer, int expiry_years, int tenor_years,
+    double strike, double flat_rate, double vol)
+{
+    QuantLib::Date today(1, QuantLib::January, 2026);
+    QuantLib::Settings::instance().evaluationDate() = today;
+    auto dc = QuantLib::Actual365Fixed();
+    auto cal = QuantLib::NullCalendar();
+    QuantLib::Date exp_date = today + QuantLib::Period(expiry_years, QuantLib::Years);
+    QuantLib::Date mat_date = exp_date + QuantLib::Period(tenor_years, QuantLib::Years);
+
+    auto disc = QuantLib::Handle<QuantLib::YieldTermStructure>(
+        QuantLib::ext::make_shared<QuantLib::FlatForward>(today, flat_rate, dc, QuantLib::Continuous));
+    auto ibor = QuantLib::ext::make_shared<QuantLib::IborIndex>(
+        "FlatIbor", QuantLib::Period(QuantLib::Semiannual), 0,
+        QuantLib::USDCurrency(), cal, QuantLib::Unadjusted, false, dc, disc);
+
+    QuantLib::Schedule sched(
+        exp_date, mat_date, QuantLib::Period(QuantLib::Semiannual), cal,
+        QuantLib::Unadjusted, QuantLib::Unadjusted,
+        QuantLib::DateGeneration::Forward, false);
+    auto swap = QuantLib::ext::make_shared<QuantLib::VanillaSwap>(
+        is_payer ? QuantLib::Swap::Payer : QuantLib::Swap::Receiver,
+        1.0, sched, strike, dc, sched, ibor, 0.0, dc);
+    auto exercise = QuantLib::ext::make_shared<QuantLib::EuropeanExercise>(exp_date);
+    QuantLib::Swaption swaption(swap, exercise);
+    swaption.setPricingEngine(
+        QuantLib::ext::make_shared<QuantLib::BlackSwaptionEngine>(disc, vol, dc));
+    return swaption.NPV();
+}
+
+double ql_price_swaption_bachelier(
+    bool is_payer, int expiry_years, int tenor_years,
+    double strike, double flat_rate, double vol_n)
+{
+    QuantLib::Date today(1, QuantLib::January, 2026);
+    QuantLib::Settings::instance().evaluationDate() = today;
+    auto dc = QuantLib::Actual365Fixed();
+    auto cal = QuantLib::NullCalendar();
+    QuantLib::Date exp_date = today + QuantLib::Period(expiry_years, QuantLib::Years);
+    QuantLib::Date mat_date = exp_date + QuantLib::Period(tenor_years, QuantLib::Years);
+
+    auto disc = QuantLib::Handle<QuantLib::YieldTermStructure>(
+        QuantLib::ext::make_shared<QuantLib::FlatForward>(today, flat_rate, dc, QuantLib::Continuous));
+    auto ibor = QuantLib::ext::make_shared<QuantLib::IborIndex>(
+        "FlatIbor", QuantLib::Period(QuantLib::Semiannual), 0,
+        QuantLib::USDCurrency(), cal, QuantLib::Unadjusted, false, dc, disc);
+
+    QuantLib::Schedule sched(
+        exp_date, mat_date, QuantLib::Period(QuantLib::Semiannual), cal,
+        QuantLib::Unadjusted, QuantLib::Unadjusted,
+        QuantLib::DateGeneration::Forward, false);
+    auto swap = QuantLib::ext::make_shared<QuantLib::VanillaSwap>(
+        is_payer ? QuantLib::Swap::Payer : QuantLib::Swap::Receiver,
+        1.0, sched, strike, dc, sched, ibor, 0.0, dc);
+    auto exercise = QuantLib::ext::make_shared<QuantLib::EuropeanExercise>(exp_date);
+    QuantLib::Swaption swaption(swap, exercise);
+    swaption.setPricingEngine(
+        QuantLib::ext::make_shared<QuantLib::BachelierSwaptionEngine>(disc, vol_n, dc));
+    return swaption.NPV();
+}
+
+double ql_price_asian_geometric(
+    int option_type, double spot, double strike, double r, double q,
+    double sigma, int t_days)
+{
+    QuantLib::Date today(1, QuantLib::January, 2026);
+    auto process = make_bsm_process(today, spot, r, q, sigma);
+    QuantLib::Option::Type type = (option_type == 0) ? QuantLib::Option::Call : QuantLib::Option::Put;
+    auto payoff = QuantLib::ext::make_shared<QuantLib::PlainVanillaPayoff>(type, strike);
+    auto exercise = QuantLib::ext::make_shared<QuantLib::EuropeanExercise>(today + t_days);
+    QuantLib::ContinuousAveragingAsianOption opt(QuantLib::Average::Geometric, payoff, exercise);
+    opt.setPricingEngine(
+        QuantLib::ext::make_shared<QuantLib::AnalyticContinuousGeometricAveragePriceAsianEngine>(process));
+    return opt.NPV();
+}
+
+double ql_price_lookback_floating(
+    int option_type, double spot, double minmax, double r, double q,
+    double sigma, int t_days)
+{
+    QuantLib::Date today(1, QuantLib::January, 2026);
+    auto process = make_bsm_process(today, spot, r, q, sigma);
+    QuantLib::Option::Type type = (option_type == 0) ? QuantLib::Option::Call : QuantLib::Option::Put;
+    auto payoff = QuantLib::ext::make_shared<QuantLib::FloatingTypePayoff>(type);
+    auto exercise = QuantLib::ext::make_shared<QuantLib::EuropeanExercise>(today + t_days);
+    QuantLib::ContinuousFloatingLookbackOption opt(minmax, payoff, exercise);
+    opt.setPricingEngine(
+        QuantLib::ext::make_shared<QuantLib::AnalyticContinuousFloatingLookbackEngine>(process));
+    return opt.NPV();
+}
+
+double ql_price_lookback_fixed(
+    int option_type, double spot, double strike, double r, double q,
+    double sigma, int t_days)
+{
+    QuantLib::Date today(1, QuantLib::January, 2026);
+    auto process = make_bsm_process(today, spot, r, q, sigma);
+    QuantLib::Option::Type type = (option_type == 0) ? QuantLib::Option::Call : QuantLib::Option::Put;
+    auto payoff = QuantLib::ext::make_shared<QuantLib::PlainVanillaPayoff>(type, strike);
+    auto exercise = QuantLib::ext::make_shared<QuantLib::EuropeanExercise>(today + t_days);
+    QuantLib::ContinuousFixedLookbackOption opt(spot, payoff, exercise);
+    opt.setPricingEngine(
+        QuantLib::ext::make_shared<QuantLib::AnalyticContinuousFixedLookbackEngine>(process));
+    return opt.NPV();
+}
+
+double ql_price_heston_analytic(
+    int option_type, double spot, double strike, double r, double q,
+    double v0, double kappa, double theta, double sigma_v, double rho, int t_days)
+{
+    QuantLib::Date today(1, QuantLib::January, 2026);
+    QuantLib::Settings::instance().evaluationDate() = today;
+    auto dc = QuantLib::Actual365Fixed();
+    auto r_ts = QuantLib::Handle<QuantLib::YieldTermStructure>(
+        QuantLib::ext::make_shared<QuantLib::FlatForward>(today, r, dc, QuantLib::Continuous));
+    auto q_ts = QuantLib::Handle<QuantLib::YieldTermStructure>(
+        QuantLib::ext::make_shared<QuantLib::FlatForward>(today, q, dc, QuantLib::Continuous));
+    auto spot_h = QuantLib::Handle<QuantLib::Quote>(
+        QuantLib::ext::make_shared<QuantLib::SimpleQuote>(spot));
+
+    auto process = QuantLib::ext::make_shared<QuantLib::HestonProcess>(
+        r_ts, q_ts, spot_h, v0, kappa, theta, sigma_v, rho);
+    auto model = QuantLib::ext::make_shared<QuantLib::HestonModel>(process);
+    auto engine = QuantLib::ext::make_shared<QuantLib::AnalyticHestonEngine>(model);
+
+    QuantLib::Option::Type type = (option_type == 0) ? QuantLib::Option::Call : QuantLib::Option::Put;
+    auto payoff = QuantLib::ext::make_shared<QuantLib::PlainVanillaPayoff>(type, strike);
+    auto exercise = QuantLib::ext::make_shared<QuantLib::EuropeanExercise>(today + t_days);
+    QuantLib::VanillaOption opt(payoff, exercise);
+    opt.setPricingEngine(engine);
+    return opt.NPV();
+}
+
+double ql_price_cap_black(
+    bool is_cap, int tenor_years, double strike, double flat_rate, double vol)
+{
+    QuantLib::Date today(1, QuantLib::January, 2026);
+    QuantLib::Settings::instance().evaluationDate() = today;
+    auto dc = QuantLib::Actual365Fixed();
+    auto cal = QuantLib::NullCalendar();
+    QuantLib::Date mat = today + QuantLib::Period(tenor_years, QuantLib::Years);
+
+    auto disc = QuantLib::Handle<QuantLib::YieldTermStructure>(
+        QuantLib::ext::make_shared<QuantLib::FlatForward>(today, flat_rate, dc, QuantLib::Continuous));
+    auto ibor = QuantLib::ext::make_shared<QuantLib::IborIndex>(
+        "FlatIbor", QuantLib::Period(QuantLib::Quarterly), 0,
+        QuantLib::USDCurrency(), cal, QuantLib::Unadjusted, false, dc, disc);
+
+    QuantLib::Schedule sched(
+        today, mat, QuantLib::Period(QuantLib::Quarterly), cal,
+        QuantLib::Unadjusted, QuantLib::Unadjusted,
+        QuantLib::DateGeneration::Forward, false);
+    QuantLib::Leg leg = QuantLib::IborLeg(sched, ibor)
+        .withNotionals(1.0)
+        .withPaymentDayCounter(dc);
+
+    auto engine = QuantLib::ext::make_shared<QuantLib::BlackCapFloorEngine>(disc, vol, dc);
+    if (is_cap) {
+        QuantLib::Cap cap(leg, std::vector<QuantLib::Rate>{strike});
+        cap.setPricingEngine(engine);
+        return cap.NPV();
+    } else {
+        QuantLib::Floor floor(leg, std::vector<QuantLib::Rate>{strike});
+        floor.setPricingEngine(engine);
+        return floor.NPV();
+    }
+}
+
+double ql_implied_vol_bs(
+    int option_type, double target_price, double spot, double strike,
+    double r, double q, int t_days)
+{
+    QuantLib::Date today(1, QuantLib::January, 2026);
+    auto process = make_bsm_process(today, spot, r, q, 0.20);
+    QuantLib::Option::Type type = (option_type == 0) ? QuantLib::Option::Call : QuantLib::Option::Put;
+    auto payoff = QuantLib::ext::make_shared<QuantLib::PlainVanillaPayoff>(type, strike);
+    auto exercise = QuantLib::ext::make_shared<QuantLib::EuropeanExercise>(today + t_days);
+    QuantLib::VanillaOption opt(payoff, exercise);
+    return opt.impliedVolatility(target_price, process);
+}
+
+double ql_price_quanto_vanilla(
+    int option_type, double spot, double strike, double r_dom, double r_for, double q,
+    double sigma_s, double sigma_fx, double rho_s_fx, int t_days)
+{
+    QuantLib::Date today(1, QuantLib::January, 2026);
+    QuantLib::Settings::instance().evaluationDate() = today;
+    auto dc = QuantLib::Actual365Fixed();
+    auto cal = QuantLib::NullCalendar();
+
+    auto spot_h = QuantLib::Handle<QuantLib::Quote>(
+        QuantLib::ext::make_shared<QuantLib::SimpleQuote>(spot));
+    auto r_dom_h = QuantLib::Handle<QuantLib::YieldTermStructure>(
+        QuantLib::ext::make_shared<QuantLib::FlatForward>(today, r_dom, dc, QuantLib::Continuous));
+    auto r_for_h = QuantLib::Handle<QuantLib::YieldTermStructure>(
+        QuantLib::ext::make_shared<QuantLib::FlatForward>(today, r_for, dc, QuantLib::Continuous));
+    auto q_h = QuantLib::Handle<QuantLib::YieldTermStructure>(
+        QuantLib::ext::make_shared<QuantLib::FlatForward>(today, q, dc, QuantLib::Continuous));
+    auto vol_s_h = QuantLib::Handle<QuantLib::BlackVolTermStructure>(
+        QuantLib::ext::make_shared<QuantLib::BlackConstantVol>(today, cal, sigma_s, dc));
+    auto vol_fx_h = QuantLib::Handle<QuantLib::BlackVolTermStructure>(
+        QuantLib::ext::make_shared<QuantLib::BlackConstantVol>(today, cal, sigma_fx, dc));
+    auto corr_h = QuantLib::Handle<QuantLib::Quote>(
+        QuantLib::ext::make_shared<QuantLib::SimpleQuote>(rho_s_fx));
+
+    auto process = QuantLib::ext::make_shared<QuantLib::BlackScholesMertonProcess>(
+        spot_h, q_h, r_dom_h, vol_s_h);
+    auto engine = QuantLib::ext::make_shared<
+        QuantLib::QuantoEngine<QuantLib::VanillaOption, QuantLib::AnalyticEuropeanEngine>>(
+        process, r_for_h, vol_fx_h, corr_h);
+
+    QuantLib::Option::Type type = (option_type == 0) ? QuantLib::Option::Call : QuantLib::Option::Put;
+    auto payoff = QuantLib::ext::make_shared<QuantLib::PlainVanillaPayoff>(type, strike);
+    auto exercise = QuantLib::ext::make_shared<QuantLib::EuropeanExercise>(today + t_days);
+    QuantLib::VanillaOption opt(payoff, exercise);
+    opt.setPricingEngine(engine);
+    return opt.NPV();
+}
+
+double ql_price_double_barrier(
+    int option_type, bool is_knock_out, double spot, double strike,
+    double lower_barrier, double upper_barrier, double rebate,
+    double r, double q, double sigma, int t_days)
+{
+    QuantLib::Date today(1, QuantLib::January, 2026);
+    auto process = make_bsm_process(today, spot, r, q, sigma);
+    QuantLib::Option::Type type = (option_type == 0) ? QuantLib::Option::Call : QuantLib::Option::Put;
+    QuantLib::DoubleBarrier::Type btype = is_knock_out
+        ? QuantLib::DoubleBarrier::KnockOut
+        : QuantLib::DoubleBarrier::KnockIn;
+    auto payoff = QuantLib::ext::make_shared<QuantLib::PlainVanillaPayoff>(type, strike);
+    auto exercise = QuantLib::ext::make_shared<QuantLib::EuropeanExercise>(today + t_days);
+    QuantLib::DoubleBarrierOption opt(btype, lower_barrier, upper_barrier, rebate, payoff, exercise);
+    opt.setPricingEngine(
+        QuantLib::ext::make_shared<QuantLib::AnalyticDoubleBarrierEngine>(process, 10));
+    return opt.NPV();
 }
 
 }  // namespace ql_sys

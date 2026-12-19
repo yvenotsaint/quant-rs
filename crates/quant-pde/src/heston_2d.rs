@@ -63,14 +63,71 @@ pub fn heston_call_pde(params: HestonPdeParams, grid: &HestonGrid) -> Result<f64
         .collect();
 
     for step in 0..n_t {
-        let theta_cn = if step < 4 { 1.0 } else { 0.5 };
+        // Douglas ADI requires theta = 1.0 for unconditional stability with nonzero Heston correlation rho
+        let theta_cn = 1.0;
+        let tau = (step + 1) as f64 * dt;
         let v_old = v.clone();
 
-        // Step 1: implicit in S-direction
+        // Update time-dependent Dirichlet S boundaries
+        let upper_s_bc = (s_max - params.strike * (-r * tau).exp()).max(0.0);
+        for j in 0..=n_v {
+            v[0][j] = 0.0;
+            v[n_s][j] = upper_s_bc;
+        }
+
+        // Precompute explicit A_0 (mixed), A_1 (S - 0.5*r), A_2 (V - 0.5*r) on v_old
+        let mut a1_old = vec![vec![0.0; n_v + 1]; n_s + 1];
+        let mut a2_old = vec![vec![0.0; n_v + 1]; n_s + 1];
+        let mut y0 = v_old.clone();
+
+        for i in 1..n_s {
+            let s = i as f64 * ds;
+            for j in 1..n_v {
+                let vj = j as f64 * dv;
+                let sqrt_vj = vj.max(0.0).sqrt();
+
+                let alpha_s = 0.5 * vj * s * s / (ds * ds);
+                let drift_s = r * s;
+                let (s_lo_c, s_mid_c, s_hi_c) = if alpha_s >= 0.5 * drift_s.abs() / ds {
+                    let beta_s = 0.5 * drift_s / ds;
+                    (alpha_s - beta_s, -2.0 * alpha_s, alpha_s + beta_s)
+                } else if drift_s >= 0.0 {
+                    (alpha_s, -2.0 * alpha_s - drift_s / ds, alpha_s + drift_s / ds)
+                } else {
+                    (alpha_s - drift_s / ds, -2.0 * alpha_s + drift_s / ds, alpha_s)
+                };
+                let l_s = s_lo_c * v_old[i - 1][j]
+                    + s_mid_c * v_old[i][j]
+                    + s_hi_c * v_old[i + 1][j]
+                    - 0.5 * r * v_old[i][j];
+
+                let alpha_v = 0.5 * sigma2_v * vj / (dv * dv);
+                let drift_v = params.kappa * (params.theta - vj.max(0.0));
+                // Upwind advection in v for strict M-matrix stability at all Peclet numbers
+                let (v_lo_c, v_mid_c, v_hi_c) = if drift_v >= 0.0 {
+                    (alpha_v, -2.0 * alpha_v - drift_v / dv, alpha_v + drift_v / dv)
+                } else {
+                    (alpha_v - drift_v / dv, -2.0 * alpha_v + drift_v / dv, alpha_v)
+                };
+                let l_v = v_lo_c * v_old[i][j - 1]
+                    + v_mid_c * v_old[i][j]
+                    + v_hi_c * v_old[i][j + 1]
+                    - 0.5 * r * v_old[i][j];
+
+                let cross = rho * params.sigma_v * s * sqrt_vj / (4.0 * ds * dv)
+                    * (v_old[i + 1][j + 1] - v_old[i + 1][j - 1] - v_old[i - 1][j + 1]
+                        + v_old[i - 1][j - 1]);
+
+                a1_old[i][j] = l_s;
+                a2_old[i][j] = l_v;
+                y0[i][j] = v_old[i][j] + dt * (l_s + l_v + cross);
+            }
+        }
+
+        // Douglas ADI Step 1: (I - theta*dt*A_1) Y_1 = Y_0 - theta*dt*A_1 V^n
+        let mut y1 = v.clone();
         for j in 1..n_v {
             let vj = j as f64 * dv;
-            let sqrt_vj = vj.max(0.0).sqrt();
-
             let n_inner = n_s - 1;
             let mut a = vec![0.0; n_inner];
             let mut b = vec![0.0; n_inner];
@@ -80,69 +137,38 @@ pub fn heston_call_pde(params: HestonPdeParams, grid: &HestonGrid) -> Result<f64
             for i in 1..n_s {
                 let s = i as f64 * ds;
                 let alpha_s = 0.5 * vj * s * s / (ds * ds);
-                let beta_s = 0.5 * r * s / ds;
-
-                let idx = i - 1;
-                a[idx] = -theta_cn * dt * (alpha_s - beta_s);
-                b[idx] = 1.0 + theta_cn * dt * (2.0 * alpha_s + r);
-                c[idx] = -theta_cn * dt * (alpha_s + beta_s);
-
-                // Explicit V-direction
-                let alpha_v = 0.5 * sigma2_v * vj / (dv * dv);
-                let beta_v = params.kappa * (params.theta - vj.max(0.0)) / (2.0 * dv);
-                let v_explicit = alpha_v
-                    * (v_old[i].get(j + 1).copied().unwrap_or(v_old[i][j]) - 2.0 * v_old[i][j]
-                        + v_old[i]
-                            .get(j.wrapping_sub(1))
-                            .copied()
-                            .unwrap_or(v_old[i][j]))
-                    + beta_v
-                        * (v_old[i].get(j + 1).copied().unwrap_or(v_old[i][j])
-                            - v_old[i]
-                                .get(j.wrapping_sub(1))
-                                .copied()
-                                .unwrap_or(v_old[i][j]));
-
-                // Cross derivative
-                let cross = {
-                    let vp = v_old
-                        .get(i + 1)
-                        .map(|row| row.get(j + 1).copied().unwrap_or(row[j]))
-                        .unwrap_or(v_old[i][j]);
-                    let vm = v_old
-                        .get(i + 1)
-                        .map(|row| row.get(j.wrapping_sub(1)).copied().unwrap_or(row[j]))
-                        .unwrap_or(v_old[i][j]);
-                    let wp = v_old
-                        .get(i.wrapping_sub(1))
-                        .map(|row| row.get(j + 1).copied().unwrap_or(row[j]))
-                        .unwrap_or(v_old[i][j]);
-                    let wm = v_old
-                        .get(i.wrapping_sub(1))
-                        .map(|row| row.get(j.wrapping_sub(1)).copied().unwrap_or(row[j]))
-                        .unwrap_or(v_old[i][j]);
-                    rho * params.sigma_v * s * sqrt_vj / (4.0 * ds * dv) * (vp - vm - wp + wm)
+                let drift_s = r * s;
+                let (s_lo_c, s_mid_c, s_hi_c) = if alpha_s >= 0.5 * drift_s.abs() / ds {
+                    let beta_s = 0.5 * drift_s / ds;
+                    (alpha_s - beta_s, -2.0 * alpha_s, alpha_s + beta_s)
+                } else if drift_s >= 0.0 {
+                    (alpha_s, -2.0 * alpha_s - drift_s / ds, alpha_s + drift_s / ds)
+                } else {
+                    (alpha_s - drift_s / ds, -2.0 * alpha_s + drift_s / ds, alpha_s)
                 };
 
-                rhs[idx] = v_old[i][j] + (1.0 - theta_cn) * dt * v_explicit + dt * cross;
+                let idx = i - 1;
+                a[idx] = -theta_cn * dt * s_lo_c;
+                b[idx] = 1.0 - theta_cn * dt * (s_mid_c - 0.5 * r);
+                c[idx] = -theta_cn * dt * s_hi_c;
+                rhs[idx] = y0[i][j] - theta_cn * dt * a1_old[i][j];
+
                 if i == 1 {
-                    rhs[0] -= a[0] * v_old[0][j];
+                    rhs[0] -= a[0] * v[0][j];
                 }
                 if i == n_s - 1 {
-                    rhs[n_inner - 1] -= c[n_inner - 1] * v_old[n_s][j];
+                    rhs[n_inner - 1] -= c[n_inner - 1] * v[n_s][j];
                 }
             }
 
-            if let Ok(sol) = thomas_solve(&a, &b, &c, &rhs) {
-                for i in 1..n_s {
-                    v[i][j] = sol[i - 1];
-                }
+            let sol = thomas_solve(&a, &b, &c, &rhs)?;
+            for i in 1..n_s {
+                y1[i][j] = sol[i - 1];
             }
         }
 
-        // Step 2: implicit in V-direction
+        // Douglas ADI Step 2: (I - theta*dt*A_2) V^{n+1} = Y_1 - theta*dt*A_2 V^n
         for i in 1..n_s {
-            let s = i as f64 * ds;
             let n_inner = n_v - 1;
             let mut a = vec![0.0; n_inner];
             let mut b = vec![0.0; n_inner];
@@ -152,48 +178,37 @@ pub fn heston_call_pde(params: HestonPdeParams, grid: &HestonGrid) -> Result<f64
             for j in 1..n_v {
                 let vj = j as f64 * dv;
                 let alpha_v = 0.5 * sigma2_v * vj / (dv * dv);
-                let beta_v = params.kappa * (params.theta - vj.max(0.0)) / (2.0 * dv);
+                let drift_v = params.kappa * (params.theta - vj.max(0.0));
+                let (v_lo_c, v_mid_c, v_hi_c) = if drift_v >= 0.0 {
+                    (alpha_v, -2.0 * alpha_v - drift_v / dv, alpha_v + drift_v / dv)
+                } else {
+                    (alpha_v - drift_v / dv, -2.0 * alpha_v + drift_v / dv, alpha_v)
+                };
 
                 let idx = j - 1;
-                a[idx] = -theta_cn * dt * (alpha_v - beta_v);
-                b[idx] = 1.0 + theta_cn * dt * (2.0 * alpha_v + r);
-                c[idx] = -theta_cn * dt * (alpha_v + beta_v);
+                a[idx] = -theta_cn * dt * v_lo_c;
+                b[idx] = 1.0 - theta_cn * dt * (v_mid_c - 0.5 * r);
+                c[idx] = -theta_cn * dt * v_hi_c;
+                rhs[idx] = y1[i][j] - theta_cn * dt * a2_old[i][j];
 
-                // Explicit S-direction
-                let alpha_s = 0.5 * vj * s * s / (ds * ds);
-                let beta_s = 0.5 * r * s / ds;
-                let s_explicit = alpha_s
-                    * (v.get(i + 1).map(|row| row[j]).unwrap_or(v[i][j]) - 2.0 * v[i][j]
-                        + v.get(i.wrapping_sub(1))
-                            .map(|row| row[j])
-                            .unwrap_or(v[i][j]))
-                    + beta_s
-                        * (v.get(i + 1).map(|row| row[j]).unwrap_or(v[i][j])
-                            - v.get(i.wrapping_sub(1))
-                                .map(|row| row[j])
-                                .unwrap_or(v[i][j]));
-
-                rhs[idx] = v[i][j] + (1.0 - theta_cn) * dt * s_explicit;
                 if j == 1 {
-                    rhs[0] -= a[0] * v[i][0];
+                    // Zero-gradient Neumann BC at v = 0
+                    b[0] += a[0];
+                    a[0] = 0.0;
                 }
                 if j == n_v - 1 {
-                    rhs[n_inner - 1] -= c[n_inner - 1] * v[i][n_v];
+                    // Zero-gradient Neumann BC at v = v_max
+                    b[n_inner - 1] += c[n_inner - 1];
+                    c[n_inner - 1] = 0.0;
                 }
             }
 
-            if let Ok(sol) = thomas_solve(&a, &b, &c, &rhs) {
-                for j in 1..n_v {
-                    v[i][j] = sol[j - 1];
-                }
+            let sol = thomas_solve(&a, &b, &c, &rhs)?;
+            for j in 1..n_v {
+                v[i][j] = sol[j - 1];
             }
-        }
-
-        // Clamp to prevent blowup
-        for row in v.iter_mut() {
-            for val in row.iter_mut() {
-                *val = val.max(0.0).min(s_max);
-            }
+            v[i][0] = v[i][1];
+            v[i][n_v] = v[i][n_v - 1];
         }
     }
 

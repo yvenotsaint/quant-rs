@@ -76,3 +76,70 @@ impl Instrument for StructuredNote {
         deps
     }
 }
+
+/// Synthetic CDO tranche contract (homogeneous portfolio under Gaussian LHP copula).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SyntheticCdo {
+    pub side: ProtectionSide,
+    pub notional: f64,
+    /// Lower attachment point in `[0, 1)` (e.g. `0.03` for 3–7% mezzanine).
+    pub attachment: f64,
+    /// Upper detachment point in `(attachment, 1]`.
+    pub detachment: f64,
+    pub running_spread: f64,
+    pub recovery_rate: f64,
+    /// Asset correlation `rho` in `[0, 1)`.
+    pub correlation: f64,
+    pub maturity_date: NaiveDate,
+    pub payment_frequency: usize,
+    pub day_count: DayCountConvention,
+    pub discount_curve_id: CurveId,
+    pub hazard_curve_id: HazardCurveId,
+}
+
+impl Instrument for SyntheticCdo {
+    fn is_expired(&self, valuation_date: NaiveDate) -> bool {
+        valuation_date >= self.maturity_date
+    }
+
+    fn market_dependencies(&self) -> Vec<MarketDep> {
+        vec![
+            MarketDep::Curve(self.discount_curve_id.clone()),
+            MarketDep::HazardCurve(self.hazard_curve_id.clone()),
+        ]
+    }
+}
+
+/// European Credit Default Swap Option (payer = right to buy protection, receiver = right to sell).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CdsOption {
+    /// `ProtectionSide::Buyer` = payer swaption (right to buy protection at `strike_spread`);
+    /// `ProtectionSide::Seller` = receiver swaption (right to sell protection at `strike_spread`).
+    pub side: ProtectionSide,
+    pub notional: f64,
+    pub strike_spread: f64,
+    pub recovery_rate: f64,
+    pub option_expiry: NaiveDate,
+    pub cds_maturity: NaiveDate,
+    pub payment_frequency: usize,
+    pub day_count: DayCountConvention,
+    /// If `true`, option knocks out upon default prior to `option_expiry` (no front-end protection).
+    pub knock_out_on_default: bool,
+    pub discount_curve_id: CurveId,
+    pub hazard_curve_id: HazardCurveId,
+    pub vol_surface_id: VolSurfaceId,
+}
+
+impl Instrument for CdsOption {
+    fn is_expired(&self, valuation_date: NaiveDate) -> bool {
+        valuation_date > self.option_expiry
+    }
+
+    fn market_dependencies(&self) -> Vec<MarketDep> {
+        vec![
+            MarketDep::Curve(self.discount_curve_id.clone()),
+            MarketDep::HazardCurve(self.hazard_curve_id.clone()),
+            MarketDep::VolSurface(self.vol_surface_id.clone()),
+        ]
+    }
+}

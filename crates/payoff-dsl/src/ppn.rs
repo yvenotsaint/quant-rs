@@ -18,7 +18,7 @@ pub fn evaluate_protected_principal_participation(
     let keys = asset_keys(n_assets);
     let basket_perf = basket_performance(path, basket_op, &keys, final_t, custom_weights)?;
     let upside = (basket_perf - participation_strike).max(0.0);
-    let raw = notional * (participation_strike + participation_coeff * upside);
+    let raw = notional * (protection_pct + participation_coeff * upside);
     let capped = cap_pct
         .map(|c| raw.min(notional * c))
         .unwrap_or(raw);

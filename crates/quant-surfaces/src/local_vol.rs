@@ -23,17 +23,26 @@ impl LocalVolSurface {
     }
 
     fn total_var(&self, ei: usize, si: usize) -> f64 {
-        let t = self.expiries[ei];
-        let v = self.vols[ei][si];
+        let Some(&t) = self.expiries.get(ei) else {
+            return 0.0;
+        };
+        let Some(&v) = self.vols.get(ei).and_then(|row| row.get(si)) else {
+            return 0.0;
+        };
         v * v * t
     }
 
     fn find_expiry_idx(&self, expiry: f64) -> Option<usize> {
+        if self.expiries.len() < 2 {
+            return Some(0);
+        }
         if expiry <= self.expiries[0] {
             return Some(0);
         }
-        if expiry >= *self.expiries.last().unwrap() {
-            return Some(self.expiries.len() - 2);
+        if let Some(&last) = self.expiries.last() {
+            if expiry >= last {
+                return Some(self.expiries.len() - 2);
+            }
         }
         for i in 0..self.expiries.len() - 1 {
             if self.expiries[i] <= expiry && expiry <= self.expiries[i + 1] {
@@ -44,11 +53,16 @@ impl LocalVolSurface {
     }
 
     fn find_strike_idx(&self, strike: f64) -> Option<usize> {
+        if self.strikes.len() < 2 {
+            return Some(0);
+        }
         if strike <= self.strikes[0] {
             return Some(0);
         }
-        if strike >= *self.strikes.last().unwrap() {
-            return Some(self.strikes.len() - 2);
+        if let Some(&last) = self.strikes.last() {
+            if strike >= last {
+                return Some(self.strikes.len() - 2);
+            }
         }
         for i in 0..self.strikes.len() - 1 {
             if self.strikes[i] <= strike && strike <= self.strikes[i + 1] {
@@ -59,10 +73,29 @@ impl LocalVolSurface {
     }
 
     fn lerp_w(&self, strike: f64, expiry: f64) -> f64 {
-        let ei = self.find_expiry_idx(expiry).unwrap_or(0);
-        let si = self.find_strike_idx(strike).unwrap_or(0);
-        let ei = ei.min(self.expiries.len() - 2);
-        let si = si.min(self.strikes.len() - 2);
+        if self.expiries.is_empty() || self.strikes.is_empty() || self.vols.is_empty() {
+            return 0.0;
+        }
+        if self.expiries.len() == 1 && self.strikes.len() == 1 {
+            return self.total_var(0, 0);
+        }
+        if self.expiries.len() == 1 {
+            let si = self.find_strike_idx(strike).unwrap_or(0).min(self.strikes.len() - 2);
+            let k0 = self.strikes[si];
+            let k1 = self.strikes[si + 1];
+            let fk = if (k1 - k0).abs() < 1e-14 { 0.0 } else { ((strike - k0) / (k1 - k0)).clamp(0.0, 1.0) };
+            return (1.0 - fk) * self.total_var(0, si) + fk * self.total_var(0, si + 1);
+        }
+        if self.strikes.len() == 1 {
+            let ei = self.find_expiry_idx(expiry).unwrap_or(0).min(self.expiries.len() - 2);
+            let t0 = self.expiries[ei];
+            let t1 = self.expiries[ei + 1];
+            let ft = if (t1 - t0).abs() < 1e-14 { 0.0 } else { ((expiry - t0) / (t1 - t0)).clamp(0.0, 1.0) };
+            return (1.0 - ft) * self.total_var(ei, 0) + ft * self.total_var(ei + 1, 0);
+        }
+
+        let ei = self.find_expiry_idx(expiry).unwrap_or(0).min(self.expiries.len() - 2);
+        let si = self.find_strike_idx(strike).unwrap_or(0).min(self.strikes.len() - 2);
 
         let t0 = self.expiries[ei];
         let t1 = self.expiries[ei + 1];
@@ -77,16 +110,13 @@ impl LocalVolSurface {
         let ft = if (t1 - t0).abs() < 1e-14 {
             0.0
         } else {
-            (expiry - t0) / (t1 - t0)
+            ((expiry - t0) / (t1 - t0)).clamp(0.0, 1.0)
         };
         let fk = if (k1 - k0).abs() < 1e-14 {
             0.0
         } else {
-            (strike - k0) / (k1 - k0)
+            ((strike - k0) / (k1 - k0)).clamp(0.0, 1.0)
         };
-
-        let ft = ft.clamp(0.0, 1.0);
-        let fk = fk.clamp(0.0, 1.0);
 
         (1.0 - ft) * (1.0 - fk) * w00
             + ft * (1.0 - fk) * w10
@@ -94,27 +124,34 @@ impl LocalVolSurface {
             + ft * fk * w11
     }
 
-    /// Dupire local volatility.
+    /// Gatheral Dupire local volatility in log-moneyness `y = ln(K / F)`:
     ///
-    /// sigma_loc^2(K,T) = dw/dT / (1 - K/(2w) * dw/dK + K^2/(4w) * (1/w * (dw/dK)^2 + d2w/dK2))
-    ///
-    /// We compute partial derivatives via central finite differences on the
-    /// total-variance grid.
+    /// `sigma_loc^2(y, T) = (dw/dT) / (1 - (y/w) dw/dy + 0.25 * (-0.25 - 1/w + y^2/w^2) (dw/dy)^2 + 0.5 d2w/dy2)`
     pub fn local_vol(&self, strike: f64, expiry: f64) -> f64 {
+        if self.expiries.is_empty() || self.strikes.is_empty() || self.vols.is_empty() {
+            return 0.0;
+        }
         let t = expiry.max(1e-12);
         let k = strike.max(1e-12);
-
-        let dk = if self.strikes.len() >= 2 {
-            let raw = (self.strikes[1] - self.strikes[0]).abs();
-            raw.max(1e-6)
+        let fwd = if self.forward.is_finite() && self.forward > 0.0 {
+            self.forward
         } else {
-            k * 0.01
+            k
+        };
+        let y = (k / fwd).ln();
+
+        let dy = if self.strikes.len() >= 2 {
+            let s0 = self.strikes[0].max(1e-12);
+            let s1 = self.strikes[1].max(1e-12);
+            (s1 / s0).ln().abs().clamp(1e-4, 0.05)
+        } else {
+            0.01
         };
         let dt = if self.expiries.len() >= 2 {
             let raw = (self.expiries[1] - self.expiries[0]).abs();
-            raw.max(1e-8)
+            raw.clamp(1e-6, 0.05)
         } else {
-            t * 0.01
+            (t * 0.01).max(1e-6)
         };
 
         let w = self.lerp_w(k, t).max(1e-12);
@@ -125,18 +162,19 @@ impl LocalVolSurface {
         let w_t_hi = self.lerp_w(k, t_hi);
         let dw_dt = (w_t_hi - w_t_lo) / (t_hi - t_lo);
 
-        let k_lo = k - dk;
-        let k_hi = k + dk;
-        let w_k_lo = self.lerp_w(k_lo, t);
-        let w_k_hi = self.lerp_w(k_hi, t);
-        let dw_dk = (w_k_hi - w_k_lo) / (k_hi - k_lo);
-        let d2w_dk2 = (w_k_hi - 2.0 * w + w_k_lo) / (dk * dk);
+        let k_lo = fwd * (y - dy).exp();
+        let k_hi = fwd * (y + dy).exp();
+        let w_y_lo = self.lerp_w(k_lo, t);
+        let w_y_hi = self.lerp_w(k_hi, t);
+        let dw_dy = (w_y_hi - w_y_lo) / (2.0 * dy);
+        let d2w_dy2 = (w_y_hi - 2.0 * w + w_y_lo) / (dy * dy);
 
         let numerator = dw_dt;
-        let denom =
-            1.0 - k / (2.0 * w) * dw_dk + k * k / (4.0 * w) * (1.0 / w * dw_dk * dw_dk + d2w_dk2);
+        let denom = 1.0 - (y / w) * dw_dy
+            + 0.25 * (-0.25 - 1.0 / w + (y * y) / (w * w)) * dw_dy * dw_dy
+            + 0.5 * d2w_dy2;
 
-        if denom <= 0.0 || numerator <= 0.0 {
+        if !denom.is_finite() || !numerator.is_finite() || denom <= 0.0 || numerator <= 0.0 {
             return 0.0;
         }
 
@@ -148,6 +186,12 @@ impl LocalVolSurface {
         let t = expiry.max(1e-12);
         let w = self.lerp_w(strike.max(1e-12), t).max(0.0);
         (w / t).sqrt()
+    }
+}
+
+impl crate::VolSurface for LocalVolSurface {
+    fn implied_vol(&self, strike: f64, expiry: f64) -> f64 {
+        self.local_vol(strike, expiry)
     }
 }
 

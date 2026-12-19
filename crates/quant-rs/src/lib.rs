@@ -71,23 +71,39 @@ pub mod prelude {
     pub use quant_credit::HazardCurve;
     pub use quant_curves::{Curve, FlatCurve, PiecewiseYieldCurve, RateHelper, ZeroCurve};
     pub use quant_engines::{
-        AnalyticBachelierEngine, AnalyticBlack76Engine, AnalyticBlackScholesEngine,
-        BachelierSwaptionEngine, BinomialTreeEngine, BinomialTreeKind, BjerksundStenslandEngine,
-        BlackSwaptionEngine, DiscountingBondEngine, DiscountingSwapEngine, Fd1dCrankNicolsonEngine,
-        McGbmEngine, MidpointCdsEngine, PayoffDslMcEngine,
+        AnalyticAsianEngine, AnalyticBachelierEngine, AnalyticBlack76Engine,
+        AnalyticBlackScholesEngine, AnalyticDoubleBarrierEngine, AnalyticHestonEngine,
+        AnalyticInverseOptionEngine, AnalyticLookbackEngine, AnalyticQuantoEngine,
+        AnalyticVarianceSwapEngine, BachelierCapFloorEngine, BachelierSwaptionEngine,
+        BinomialTreeEngine, BinomialTreeKind, BjerksundStenslandEngine, BlackCapFloorEngine,
+        BlackCdsOptionEngine, BlackSwaptionEngine, DiscountingBondEngine, DiscountingFraEngine,
+        DiscountingSwapEngine, Fd1dCrankNicolsonEngine, FdBlackScholesBarrierEngine,
+        FdHestonVanillaEngine, GaussianLhpCdoEngine, Hw1fBermudanSwaptionEngine, IsdaCdsEngine,
+        McAmericanEngine, McGbmEngine, McLocalVolEngine, MidpointCdsEngine, PayoffDslMcEngine,
+        TreeCallableFixedRateBondEngine,
     };
     pub use quant_instruments::{
-        AmericanOption, BarrierKind, BarrierOption, CashFlow, CreditDefaultSwap, DigitalOption,
-        EngineError, EuropeanOption, FixedRateBond, FloatingRateBond, IndexSpec, Instrument, Leg,
-        MarketDep, OisSwap, PricingEngine, PricingResult, ProtectionSide, StructuredNote, SwapSide,
-        Swaption, VanillaSwap, ZeroCouponBond,
+        AmericanOption, AsianAveragingKind, AsianOption, BarrierKind, BarrierOption,
+        BermudanSwaption, CallabilityEntry, CallableFixedRateBond, CapFloor, CapFloorKind,
+        CashFlow, CdsOption, CreditDefaultSwap, DigitalOption, DoubleBarrierOption, EngineError,
+        EuropeanOption, FixedRateBond, FloatingRateBond, ForwardRateAgreement, IndexSpec,
+        Instrument, InverseOption, Leg, LookbackOption, LookbackStrikeKind, MarketDep, OisSwap,
+        PricingEngine, PricingResult, ProtectionSide, QuantoVanillaOption, StructuredNote,
+        SwapSide, Swaption, SyntheticCdo, VanillaSwap, VarianceSwap, ZeroCouponBond,
     };
+    pub use quant_models::double_barrier::DoubleBarrierKind;
+    pub use quant_models::quanto::{quanto_black_scholes, QuantoGreeks};
     pub use quant_market::{
         compute_numerical_greeks, BucketKernel, BumpSpec, CorrelationId, CorrelationMatrix,
         CurveId, FixingStore, FxPair, HazardCurveId, IndexId, MarketContext, MarketError,
         MarketGraph, NumericalGreeks, NumericalGreeksConfig, QuoteKey, RiskTargets, RollMode,
         Shift, SpotId, VolSurfaceId,
     };
+    pub use quant_models::heston_analytic::{
+        calibrate_heston_analytic, heston_analytic_price, HestonAnalyticCalibResult,
+        HestonAnalyticParams,
+    };
     pub use quant_models::{Greeks, OptionKind};
+    pub use quant_rates_models::G2pp;
     pub use quant_surfaces::{FlatVol, Sabr, VolSurface};
 }

@@ -1,6 +1,7 @@
-//! Full Reiner-Rubinstein barrier option pricing (all 8 combinations).
+//! Full Reiner-Rubinstein (1991) barrier option pricing (all 8 combinations + rebate).
 //!
-//! Continuous-barrier European barrier options: up/down × in/out × call/put.
+//! Continuous-barrier European barrier options: up/down × in/out × call/put,
+//! matching QuantLib's `AnalyticBarrierEngine` (Haug 2007, Section 4.17.1).
 
 use crate::{black_scholes, norm_cdf, ModelError, OptionKind};
 
@@ -25,215 +26,260 @@ pub struct BarrierOption {
     pub t: f64,
 }
 
-/// Price a barrier option using the full Reiner-Rubinstein (1991) formulae.
+/// Price a continuous barrier option (with zero rebate) using the full Reiner-Rubinstein (1991)
+/// formulae for all 8 combinations of (Call/Put) × (UpIn/UpOut/DownIn/DownOut).
 pub fn barrier_price(bo: BarrierOption) -> Result<f64, ModelError> {
+    barrier_price_with_rebate(bo, 0.0)
+}
+
+/// Price a continuous barrier option with rebate using Reiner-Rubinstein (1991).
+///
+/// Matches QuantLib `AnalyticBarrierEngine`:
+/// - Knock-out rebates are paid at hit time (first-passage discounting via `F` term).
+/// - Knock-in rebates are paid at expiry if the barrier is never hit (`E` term).
+pub fn barrier_price_with_rebate(bo: BarrierOption, rebate: f64) -> Result<f64, ModelError> {
     if bo.spot <= 0.0 || bo.strike <= 0.0 || bo.barrier <= 0.0 {
         return Err(ModelError::BadInput);
     }
-    if bo.t <= 0.0 || bo.sigma <= 0.0 {
-        return Ok(0.0);
-    }
-
     let BarrierOption {
         kind,
         barrier_type,
-        spot,
-        strike,
-        barrier,
+        spot: s,
+        strike: k,
+        barrier: h,
         r,
         q,
         sigma,
         t,
     } = bo;
 
-    match (kind, barrier_type) {
-        (OptionKind::Call, _) => barrier_call(spot, strike, barrier, r, q, sigma, t, barrier_type),
-        (OptionKind::Put, _) => barrier_call(
-            strike,
-            spot,
-            barrier,
-            q,
-            r,
-            sigma,
-            t,
-            swap_barrier(barrier_type),
-        ),
+    // Check immediate barrier breach
+    let is_down = matches!(barrier_type, BarrierType::DownIn | BarrierType::DownOut);
+    let breached = if is_down { s <= h } else { s >= h };
+    if breached {
+        return match barrier_type {
+            BarrierType::DownOut | BarrierType::UpOut => Ok(rebate.max(0.0)),
+            BarrierType::DownIn | BarrierType::UpIn => {
+                if t <= 0.0 {
+                    let intr = match kind {
+                        OptionKind::Call => (s - k).max(0.0),
+                        OptionKind::Put => (k - s).max(0.0),
+                    };
+                    return Ok(intr);
+                }
+                Ok(black_scholes(kind, s, k, r, q, sigma, t)?.price)
+            }
+        };
     }
-}
 
-fn swap_barrier(bt: BarrierType) -> BarrierType {
-    match bt {
-        BarrierType::UpIn => BarrierType::DownIn,
-        BarrierType::UpOut => BarrierType::DownOut,
-        BarrierType::DownIn => BarrierType::UpIn,
-        BarrierType::DownOut => BarrierType::UpOut,
+    if t <= 0.0 {
+        return match barrier_type {
+            BarrierType::DownOut | BarrierType::UpOut => {
+                let intr = match kind {
+                    OptionKind::Call => (s - k).max(0.0),
+                    OptionKind::Put => (k - s).max(0.0),
+                };
+                Ok(intr)
+            }
+            BarrierType::DownIn | BarrierType::UpIn => Ok(rebate.max(0.0)),
+        };
     }
-}
+    if sigma <= 0.0 {
+        let df_r = (-r * t).exp();
+        let fwd = s * ((r - q) * t).exp();
+        let hit_at_end = if is_down { fwd <= h } else { fwd >= h };
+        let pay = match kind {
+            OptionKind::Call => (fwd - k).max(0.0) * df_r,
+            OptionKind::Put => (k - fwd).max(0.0) * df_r,
+        };
+        return Ok(match barrier_type {
+            BarrierType::DownOut | BarrierType::UpOut => {
+                if hit_at_end { rebate * df_r } else { pay }
+            }
+            BarrierType::DownIn | BarrierType::UpIn => {
+                if hit_at_end { pay } else { rebate * df_r }
+            }
+        });
+    }
 
-fn barrier_call(
-    spot: f64,
-    strike: f64,
-    barrier: f64,
-    r: f64,
-    q: f64,
-    sigma: f64,
-    t: f64,
-    bt: BarrierType,
-) -> Result<f64, ModelError> {
-    let vanilla = black_scholes(OptionKind::Call, spot, strike, r, q, sigma, t)?.price;
+    let b = r - q;
+    let sigma2 = sigma * sigma;
+    let sqrt_t = t.sqrt();
+    let vol_sqrt_t = sigma * sqrt_t;
+    let mu = (b - 0.5 * sigma2) / sigma2;
+    let lambda = (mu * mu + 2.0 * r / sigma2).max(0.0).sqrt();
 
-    let ki = match bt {
-        BarrierType::DownIn => down_in_call(spot, strike, barrier, r, q, sigma, t),
-        BarrierType::UpIn => up_in_call(spot, strike, barrier, r, q, sigma, t),
-        BarrierType::DownOut => {
-            return Ok((vanilla - down_in_call(spot, strike, barrier, r, q, sigma, t)).max(0.0))
+    let x1 = (s / k).ln() / vol_sqrt_t + (1.0 + mu) * vol_sqrt_t;
+    let x2 = (s / h).ln() / vol_sqrt_t + (1.0 + mu) * vol_sqrt_t;
+    let y1 = (h * h / (s * k)).ln() / vol_sqrt_t + (1.0 + mu) * vol_sqrt_t;
+    let y2 = (h / s).ln() / vol_sqrt_t + (1.0 + mu) * vol_sqrt_t;
+    let z = (h / s).ln() / vol_sqrt_t + lambda * vol_sqrt_t;
+
+    let df_r = (-r * t).exp();
+    let df_q = (-q * t).exp();
+    let hs = h / s;
+    let hs_2mu2 = hs.powf(2.0 * (mu + 1.0));
+    let hs_2mu = hs.powf(2.0 * mu);
+
+    let term_a = |phi: f64| -> f64 {
+        phi * s * df_q * norm_cdf(phi * x1)
+            - phi * k * df_r * norm_cdf(phi * (x1 - vol_sqrt_t))
+    };
+    let term_b = |phi: f64| -> f64 {
+        phi * s * df_q * norm_cdf(phi * x2)
+            - phi * k * df_r * norm_cdf(phi * (x2 - vol_sqrt_t))
+    };
+    let term_c = |phi: f64, eta: f64| -> f64 {
+        phi * s * df_q * hs_2mu2 * norm_cdf(eta * y1)
+            - phi * k * df_r * hs_2mu * norm_cdf(eta * (y1 - vol_sqrt_t))
+    };
+    let term_d = |phi: f64, eta: f64| -> f64 {
+        phi * s * df_q * hs_2mu2 * norm_cdf(eta * y2)
+            - phi * k * df_r * hs_2mu * norm_cdf(eta * (y2 - vol_sqrt_t))
+    };
+    let term_e = |eta: f64| -> f64 {
+        if rebate == 0.0 {
+            return 0.0;
         }
-        BarrierType::UpOut => {
-            return Ok((vanilla - up_in_call(spot, strike, barrier, r, q, sigma, t)).max(0.0))
+        rebate
+            * df_r
+            * (norm_cdf(eta * (x2 - vol_sqrt_t))
+                - hs_2mu * norm_cdf(eta * (y2 - vol_sqrt_t)))
+    };
+    let term_f = |eta: f64| -> f64 {
+        if rebate == 0.0 {
+            return 0.0;
+        }
+        rebate
+            * (hs.powf(mu + lambda) * norm_cdf(eta * z)
+                + hs.powf(mu - lambda) * norm_cdf(eta * (z - 2.0 * lambda * vol_sqrt_t)))
+    };
+
+    let price = match (kind, barrier_type) {
+        // Call Down-and-In (phi=1, eta=1)
+        (OptionKind::Call, BarrierType::DownIn) => {
+            if k > h {
+                term_c(1.0, 1.0) + term_e(1.0)
+            } else {
+                term_a(1.0) - term_b(1.0) + term_d(1.0, 1.0) + term_e(1.0)
+            }
+        }
+        // Call Up-and-In (phi=1, eta=-1)
+        (OptionKind::Call, BarrierType::UpIn) => {
+            if k > h {
+                term_a(1.0) + term_e(-1.0)
+            } else {
+                term_b(1.0) - term_c(1.0, -1.0) + term_d(1.0, -1.0) + term_e(-1.0)
+            }
+        }
+        // Put Down-and-In (phi=-1, eta=1)
+        (OptionKind::Put, BarrierType::DownIn) => {
+            if k > h {
+                term_b(-1.0) - term_c(-1.0, 1.0) + term_d(-1.0, 1.0) + term_e(1.0)
+            } else {
+                term_a(-1.0) + term_e(1.0)
+            }
+        }
+        // Put Up-and-In (phi=-1, eta=-1)
+        (OptionKind::Put, BarrierType::UpIn) => {
+            if k > h {
+                term_a(-1.0) - term_b(-1.0) + term_d(-1.0, -1.0) + term_e(-1.0)
+            } else {
+                term_c(-1.0, -1.0) + term_e(-1.0)
+            }
+        }
+        // Call Down-and-Out (phi=1, eta=1)
+        (OptionKind::Call, BarrierType::DownOut) => {
+            if k > h {
+                term_a(1.0) - term_c(1.0, 1.0) + term_f(1.0)
+            } else {
+                term_b(1.0) - term_d(1.0, 1.0) + term_f(1.0)
+            }
+        }
+        // Call Up-and-Out (phi=1, eta=-1)
+        (OptionKind::Call, BarrierType::UpOut) => {
+            if k > h {
+                term_f(-1.0)
+            } else {
+                term_a(1.0) - term_b(1.0) + term_c(1.0, -1.0) - term_d(1.0, -1.0) + term_f(-1.0)
+            }
+        }
+        // Put Down-and-Out (phi=-1, eta=1)
+        (OptionKind::Put, BarrierType::DownOut) => {
+            if k > h {
+                term_a(-1.0) - term_b(-1.0) + term_c(-1.0, 1.0) - term_d(-1.0, 1.0) + term_f(1.0)
+            } else {
+                term_f(1.0)
+            }
+        }
+        // Put Up-and-Out (phi=-1, eta=-1)
+        (OptionKind::Put, BarrierType::UpOut) => {
+            if k > h {
+                term_b(-1.0) - term_d(-1.0, -1.0) + term_f(-1.0)
+            } else {
+                term_a(-1.0) - term_c(-1.0, -1.0) + term_f(-1.0)
+            }
         }
     };
 
-    Ok(ki.max(0.0))
-}
-
-fn down_in_call(spot: f64, strike: f64, barrier: f64, r: f64, q: f64, sigma: f64, t: f64) -> f64 {
-    if spot <= barrier {
-        return black_scholes(OptionKind::Call, spot, strike, r, q, sigma, t)
-            .map(|g| g.price)
-            .unwrap_or(0.0);
-    }
-
-    let sigma2 = sigma * sigma;
-    let sqrt_t = t.sqrt();
-    let nu = r - q + 0.5 * sigma2;
-    let lam = (r - q) / sigma2 + 0.5;
-    let df_r = (-r * t).exp();
-    let df_q = (-q * t).exp();
-    let bp = barrier / spot;
-
-    if strike >= barrier {
-        let x = ((barrier * barrier / (spot * strike)).ln() + nu * t) / (sigma * sqrt_t);
-        let bp2l = bp.powf(2.0 * lam);
-        let bp2lm2 = bp.powf(2.0 * lam - 2.0);
-        spot * df_q * bp2l * norm_cdf(x) - strike * df_r * bp2lm2 * norm_cdf(x - sigma * sqrt_t)
-    } else {
-        let x1 = ((spot / barrier).ln() + nu * t) / (sigma * sqrt_t);
-        let y = ((barrier * barrier / (spot * strike)).ln() + nu * t) / (sigma * sqrt_t);
-        let bp2l = bp.powf(2.0 * lam);
-        let bp2lm2 = bp.powf(2.0 * lam - 2.0);
-
-        let a = spot * df_q * norm_cdf(x1) - strike * df_r * norm_cdf(x1 - sigma * sqrt_t);
-        let b = spot * df_q * bp2l * norm_cdf(y)
-            - strike * df_r * bp2lm2 * norm_cdf(y - sigma * sqrt_t);
-        a - b
-    }
-}
-
-fn up_in_call(spot: f64, strike: f64, barrier: f64, r: f64, q: f64, sigma: f64, t: f64) -> f64 {
-    if spot >= barrier {
-        return black_scholes(OptionKind::Call, spot, strike, r, q, sigma, t)
-            .map(|g| g.price)
-            .unwrap_or(0.0);
-    }
-
-    let sigma2 = sigma * sigma;
-    let sqrt_t = t.sqrt();
-    let nu = r - q + 0.5 * sigma2;
-    let lam = (r - q) / sigma2 + 0.5;
-    let df_r = (-r * t).exp();
-    let df_q = (-q * t).exp();
-    let bp = barrier / spot;
-    let bp2l = bp.powf(2.0 * lam);
-    let bp2lm2 = bp.powf(2.0 * lam - 2.0);
-
-    if strike >= barrier {
-        let y = ((barrier * barrier / (spot * strike)).ln() + nu * t) / (sigma * sqrt_t);
-        spot * df_q * bp2l * norm_cdf(y) - strike * df_r * bp2lm2 * norm_cdf(y - sigma * sqrt_t)
-    } else {
-        let d1 = ((spot / strike).ln() + nu * t) / (sigma * sqrt_t);
-        let y = ((barrier * barrier / (spot * strike)).ln() + nu * t) / (sigma * sqrt_t);
-        let z = ((barrier / spot).ln() + nu * t) / (sigma * sqrt_t);
-
-        let term1 = spot * df_q * norm_cdf(d1) - strike * df_r * norm_cdf(d1 - sigma * sqrt_t);
-        let term2 = spot * df_q * bp2l * norm_cdf(y)
-            - strike * df_r * bp2lm2 * norm_cdf(y - sigma * sqrt_t);
-        let term3 = spot * df_q * bp2l * norm_cdf(z)
-            - strike * df_r * bp2lm2 * norm_cdf(z - sigma * sqrt_t);
-
-        term1 - term2 + term3
-    }
+    Ok(price.max(0.0))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn bo(kind: OptionKind, bt: BarrierType) -> BarrierOption {
-        BarrierOption {
-            kind,
-            barrier_type: bt,
-            spot: 100.0,
-            strike: 100.0,
-            barrier: 110.0,
-            r: 0.05,
-            q: 0.0,
-            sigma: 0.2,
-            t: 1.0,
+    #[test]
+    fn in_plus_out_equals_vanilla_all_combos() {
+        for &(kind, s, k, h) in &[
+            (OptionKind::Call, 100.0, 100.0, 110.0),
+            (OptionKind::Call, 100.0, 95.0, 110.0),
+            (OptionKind::Call, 100.0, 105.0, 85.0),
+            (OptionKind::Call, 100.0, 80.0, 85.0),
+            (OptionKind::Put, 100.0, 105.0, 85.0),
+            (OptionKind::Put, 100.0, 80.0, 85.0),
+            (OptionKind::Put, 100.0, 95.0, 115.0),
+            (OptionKind::Put, 100.0, 120.0, 115.0),
+        ] {
+            let (bt_in, bt_out) = if h > s {
+                (BarrierType::UpIn, BarrierType::UpOut)
+            } else {
+                (BarrierType::DownIn, BarrierType::DownOut)
+            };
+            let vanilla = black_scholes(kind, s, k, 0.05, 0.02, 0.2, 1.0).unwrap().price;
+            let ki = barrier_price(BarrierOption {
+                kind,
+                barrier_type: bt_in,
+                spot: s,
+                strike: k,
+                barrier: h,
+                r: 0.05,
+                q: 0.02,
+                sigma: 0.2,
+                t: 1.0,
+            })
+            .unwrap();
+            let ko = barrier_price(BarrierOption {
+                kind,
+                barrier_type: bt_out,
+                spot: s,
+                strike: k,
+                barrier: h,
+                r: 0.05,
+                q: 0.02,
+                sigma: 0.2,
+                t: 1.0,
+            })
+            .unwrap();
+            assert!(
+                (ki + ko - vanilla).abs() < 1e-10,
+                "{kind:?} S={s} K={k} H={h}: ki={ki} ko={ko} vanilla={vanilla}"
+            );
         }
     }
 
     #[test]
-    fn in_plus_out_equals_vanilla_call() {
-        let ki = bo(OptionKind::Call, BarrierType::UpIn);
-        let ko = bo(OptionKind::Call, BarrierType::UpOut);
-        let vanilla = black_scholes(OptionKind::Call, 100.0, 100.0, 0.05, 0.0, 0.2, 1.0)
-            .unwrap()
-            .price;
-        let ki_price = barrier_price(ki).unwrap();
-        let ko_price = barrier_price(ko).unwrap();
-        assert!(
-            (ki_price + ko_price - vanilla).abs() < 1e-6,
-            "ki={ki_price} ko={ko_price} vanilla={vanilla}"
-        );
-    }
-
-    #[test]
-    fn down_in_plus_down_out_equals_vanilla_put() {
-        let di = BarrierOption {
-            kind: OptionKind::Put,
-            barrier_type: BarrierType::DownIn,
-            spot: 100.0,
-            strike: 100.0,
-            barrier: 90.0,
-            r: 0.05,
-            q: 0.0,
-            sigma: 0.2,
-            t: 1.0,
-        };
-        let d_o = BarrierOption {
-            kind: OptionKind::Put,
-            barrier_type: BarrierType::DownOut,
-            spot: 100.0,
-            strike: 100.0,
-            barrier: 90.0,
-            r: 0.05,
-            q: 0.0,
-            sigma: 0.2,
-            t: 1.0,
-        };
-        let vanilla = black_scholes(OptionKind::Put, 100.0, 100.0, 0.05, 0.0, 0.2, 1.0)
-            .unwrap()
-            .price;
-        let ki_price = barrier_price(di).unwrap();
-        let ko_price = barrier_price(d_o).unwrap();
-        assert!(
-            (ki_price + ko_price - vanilla).abs() < 1e-6,
-            "ki={ki_price} ko={ko_price} vanilla={vanilla}"
-        );
-    }
-
-    #[test]
-    fn already_knocked_out_is_zero() {
+    fn already_knocked_out_is_rebate() {
         let ko = BarrierOption {
             kind: OptionKind::Call,
             barrier_type: BarrierType::UpOut,
@@ -246,6 +292,7 @@ mod tests {
             t: 1.0,
         };
         assert_eq!(barrier_price(ko).unwrap(), 0.0);
+        assert_eq!(barrier_price_with_rebate(ko, 5.0).unwrap(), 5.0);
     }
 
     #[test]
@@ -265,33 +312,6 @@ mod tests {
             .unwrap()
             .price;
         let p = barrier_price(ki).unwrap();
-        assert!((p - vanilla).abs() < 1e-6);
-    }
-
-    #[test]
-    fn up_out_call_le_vanilla() {
-        let ko_price = barrier_price(bo(OptionKind::Call, BarrierType::UpOut)).unwrap();
-        let vanilla = black_scholes(OptionKind::Call, 100.0, 100.0, 0.05, 0.0, 0.2, 1.0)
-            .unwrap()
-            .price;
-        assert!(
-            ko_price <= vanilla + 1e-10,
-            "ko={ko_price} vanilla={vanilla}"
-        );
-    }
-
-    #[test]
-    fn barrier_price_non_negative() {
-        for bt in [
-            BarrierType::UpIn,
-            BarrierType::UpOut,
-            BarrierType::DownIn,
-            BarrierType::DownOut,
-        ] {
-            for kind in [OptionKind::Call, OptionKind::Put] {
-                let p = barrier_price(bo(kind, bt)).unwrap();
-                assert!(p >= -1e-10, "{kind:?} {bt:?} gave {p}");
-            }
-        }
+        assert!((p - vanilla).abs() < 1e-10);
     }
 }

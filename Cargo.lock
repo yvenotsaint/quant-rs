@@ -768,6 +768,7 @@ dependencies = [
  "quant-mc",
  "quant-models",
  "quant-pde",
+ "quant-rates-models",
  "quant-surfaces",
 ]
 
@@ -810,6 +811,7 @@ version = "0.1.0"
 dependencies = [
  "chrono",
  "criterion",
+ "quant-calib",
  "quant-curves",
  "quant-models",
  "quant-surfaces",
@@ -858,8 +860,11 @@ dependencies = [
 name = "quant-rates-models"
 version = "0.1.0"
 dependencies = [
+ "chrono",
+ "pe-conventions",
  "quant-curves",
  "quant-models",
+ "quant-surfaces",
  "rand",
  "rand_distr",
  "serde",
@@ -905,6 +910,7 @@ name = "quant-surfaces"
 version = "0.1.0"
 dependencies = [
  "chrono",
+ "quant-calib",
  "rand",
  "rust_decimal",
  "serde",

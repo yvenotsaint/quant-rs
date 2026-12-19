@@ -62,7 +62,9 @@ impl HazardCurve {
             integral += self.hazards[i] * (pillar - prev);
             prev = pillar;
         }
-        let last = *self.hazards.last().unwrap();
+        let Some(&last) = self.hazards.last() else {
+            return 1.0;
+        };
         integral += last * (t - prev);
         (-integral).exp()
     }
@@ -78,7 +80,7 @@ pub fn bootstrap_hazard_from_cds(
     recovery: f64,
     premium_frequency: usize,
 ) -> Result<HazardCurve, CreditError> {
-    if quotes.is_empty() {
+    if quotes.is_empty() || premium_frequency == 0 {
         return Err(CreditError::Empty);
     }
     let mut tenors: Vec<f64> = Vec::with_capacity(quotes.len());
@@ -97,7 +99,9 @@ pub fn bootstrap_hazard_from_cds(
             };
             cds_par_residual(&curve, &discount, s, t, recovery, dt)
         };
-        let lambda = bisect(f, 1e-8, 5.0, 1e-10, 200).ok_or(CreditError::BootstrapFailed(t))?;
+        let lambda = bisect(&f, 1e-8, 5.0, 1e-10, 200)
+            .or_else(|| bisect(&f, 1e-8, 50.0, 1e-10, 250))
+            .ok_or(CreditError::BootstrapFailed(t))?;
         tenors.push(t);
         hazards.push(lambda);
     }
@@ -145,6 +149,9 @@ pub fn cds_pv(
     recovery: f64,
     premium_frequency: usize,
 ) -> f64 {
+    if tenor <= 0.0 || premium_frequency == 0 {
+        return 0.0;
+    }
     let dt = 1.0 / premium_frequency as f64;
     let protection = protection_leg_pv(curve, &discount, tenor, recovery, dt);
     let premium = premium_leg_pv(curve, &discount, tenor, dt);
@@ -158,7 +165,10 @@ fn protection_leg_pv<F: Fn(f64) -> f64>(
     recovery: f64,
     dt: f64,
 ) -> f64 {
-    let n = (tenor / dt).ceil() as usize;
+    if tenor <= 0.0 || dt <= 0.0 {
+        return 0.0;
+    }
+    let n = ((tenor / dt).ceil() as usize).max(1);
     let step = tenor / n as f64;
     let mut pv = 0.0;
     let mut t = step * 0.5;
@@ -178,12 +188,21 @@ fn premium_leg_pv<F: Fn(f64) -> f64>(
     tenor: f64,
     dt: f64,
 ) -> f64 {
-    let n = (tenor / dt).round() as usize;
+    if tenor <= 0.0 || dt <= 0.0 {
+        return 0.0;
+    }
+    let n = ((tenor / dt).round() as usize).max(1);
+    let step = tenor / n as f64;
     let mut pv = 0.0;
     for i in 1..=n {
-        let t = i as f64 * dt;
+        let t_prev = (i - 1) as f64 * step;
+        let t = i as f64 * step;
+        let t_mid = 0.5 * (t_prev + t);
+        let q_prev = curve.survival(t_prev);
         let q = curve.survival(t);
-        pv += dt * q * (-discount(t) * t).exp();
+        // Scheduled coupon paid if surviving at t + midpoint accrual-on-default (ISDA standard)
+        pv += step * q * (-discount(t) * t).exp()
+            + 0.5 * step * (q_prev - q) * (-discount(t_mid) * t_mid).exp();
     }
     pv
 }
@@ -256,8 +275,8 @@ pub fn gaussian_copula_default_times(
     max_t: f64,
 ) -> Vec<f64> {
     let rho = rho.clamp(-0.99, 0.99);
-    let sqrt_r = rho.sqrt().max(0.0);
-    let sqrt_1mr = (1.0 - rho).sqrt().max(0.0);
+    let sqrt_r = rho.signum() * rho.abs().sqrt();
+    let sqrt_1mr = (1.0 - rho.abs()).sqrt();
     let mut out = Vec::with_capacity(names.len());
     for (i, h) in names.iter().enumerate() {
         let z = sqrt_r * market_factor + sqrt_1mr * idio[i.min(idio.len() - 1)];
@@ -317,19 +336,40 @@ pub fn nth_to_default_mc(
         let m: f64 = normal.sample(&mut rng);
         let idio: Vec<f64> = names.iter().map(|_| normal.sample(&mut rng)).collect();
         let curves: Vec<HazardCurve> = names.iter().map(|(c, _)| c.clone()).collect();
-        let mut times = gaussian_copula_default_times(&curves, rho, m, &idio, maturity * 5.0);
-        times.sort_by(|a, b| a.partial_cmp(b).unwrap());
-        let (tau_n, notional_n) = if n_th <= times.len() {
-            (times[n_th - 1], names[n_th - 1].1)
+        let times = gaussian_copula_default_times(&curves, rho, m, &idio, maturity * 5.0);
+        let mut indexed: Vec<(f64, usize)> = times
+            .into_iter()
+            .enumerate()
+            .map(|(i, t)| (t, i))
+            .collect();
+        indexed.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let (tau_n, notional_n) = if n_th >= 1 && n_th <= indexed.len() {
+            let (t_def, name_idx) = indexed[n_th - 1];
+            (t_def, names[name_idx].1)
         } else {
             (f64::INFINITY, 0.0)
         };
         if tau_n < maturity {
             prot_sum += (1.0 - recovery) * notional_n * discount(tau_n);
-            prem_sum += tau_n * discount(tau_n * 0.5);
-        } else {
-            prem_sum += maturity * discount(maturity * 0.5);
         }
+        // Quarterly premium schedule up to min(tau_n, maturity) with accrual-on-default
+        let dt = 0.25;
+        let n_steps = ((maturity / dt).ceil() as usize).max(1);
+        let step = maturity / n_steps as f64;
+        let mut prem_path = 0.0;
+        for k in 1..=n_steps {
+            let t_prev = (k - 1) as f64 * step;
+            let t_curr = k as f64 * step;
+            if tau_n > t_curr {
+                prem_path += step * discount(t_curr);
+            } else if tau_n > t_prev {
+                prem_path += (tau_n - t_prev) * discount(tau_n);
+                break;
+            } else {
+                break;
+            }
+        }
+        prem_sum += prem_path;
     }
     (prot_sum / n_paths as f64, prem_sum / n_paths as f64)
 }

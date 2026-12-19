@@ -19,13 +19,22 @@ pub struct HestonParams {
     pub mu: f64,
 }
 
-/// Generate Heston paths using Euler-Maruyama with full truncation.
-///
-/// Returns `n_paths` spot-price paths, each of length `steps + 1`.
-/// The variance process uses full truncation: v_plus = max(v, 0) in
-/// both drift and diffusion, with the raw v clamped at each step.
+/// Generate Heston paths over maturity `1.0` year using Euler-Maruyama with full truncation
+/// and true antithetic variates.
 pub fn heston_paths(
     params: HestonParams,
+    steps: usize,
+    n_paths: usize,
+    seed: u64,
+) -> Result<Vec<Vec<f64>>, McError> {
+    heston_paths_with_maturity(params, 1.0, steps, n_paths, seed)
+}
+
+/// Generate Heston paths over an explicit `maturity` (in years) using Euler-Maruyama
+/// with full truncation and true antithetic variates (reusing and negating primary Z draws).
+pub fn heston_paths_with_maturity(
+    params: HestonParams,
+    maturity: f64,
     steps: usize,
     n_paths: usize,
     seed: u64,
@@ -33,19 +42,20 @@ pub fn heston_paths(
     if n_paths == 0 {
         return Err(McError::ZeroPaths);
     }
-    if steps == 0 {
+    if steps == 0 || maturity <= 0.0 {
         return Err(McError::ZeroSteps);
     }
     let rho = params.rho.clamp(-0.9999, 0.9999);
     let sqrt_1mr2 = (1.0 - rho * rho).sqrt();
-    let dt = 1.0 / steps as f64;
+    let dt = maturity / steps as f64;
     let sqrt_dt = dt.sqrt();
-    let n_full = (n_paths + 1) / 2;
+    let n_full = n_paths.div_ceil(2);
 
     let mut rng_state = seed | 1;
     let mut paths = Vec::with_capacity(n_paths);
 
     for _ in 0..n_full {
+        let mut anti_rng_state = rng_state;
         let (path, _v_path) = simulate_one_path(
             &params,
             steps,
@@ -65,7 +75,7 @@ pub fn heston_paths(
                 sqrt_dt,
                 rho,
                 sqrt_1mr2,
-                &mut rng_state,
+                &mut anti_rng_state,
                 true,
             );
             paths.push(anti_path);
@@ -156,6 +166,95 @@ fn simulate_one_path(
         var[i + 1] = v_next.max(0.0);
     }
     (spot, var)
+}
+
+/// Generate Heston paths over `maturity` using Andersen's (2008) Quadratic-Exponential (QE)
+/// scheme (QuantLib `HestonProcess::QuadraticExponential`) with antithetic variates.
+///
+/// Strictly preserves `v >= 0` with weak-order 2 accuracy even when the Feller condition
+/// `2*kappa*theta > sigma_v^2` is violated.
+pub fn heston_paths_qe(
+    params: HestonParams,
+    maturity: f64,
+    steps: usize,
+    n_paths: usize,
+    seed: u64,
+) -> Result<Vec<Vec<f64>>, McError> {
+    if n_paths == 0 {
+        return Err(McError::ZeroPaths);
+    }
+    if steps == 0 || maturity <= 0.0 {
+        return Err(McError::ZeroSteps);
+    }
+    let dt = maturity / steps as f64;
+    let rho = params.rho.clamp(-0.9999, 0.9999);
+    let kappa = params.kappa.max(1e-8);
+    let sigma_v = params.sigma_v.max(1e-8);
+    let e_k = (-kappa * dt).exp();
+    let one_m_ek = 1.0 - e_k;
+
+    // Andersen (2008) central-discretization coefficients (gamma1 = gamma2 = 0.5)
+    let k0 = -rho * kappa * params.theta * dt / sigma_v;
+    let k1 = 0.5 * dt * (kappa * rho / sigma_v - 0.5) - rho / sigma_v;
+    let k2 = 0.5 * dt * (kappa * rho / sigma_v - 0.5) + rho / sigma_v;
+    let k3 = 0.5 * dt * (1.0 - rho * rho);
+    let k4 = 0.5 * dt * (1.0 - rho * rho);
+    const PSI_C: f64 = 1.5;
+
+    let n_full = n_paths.div_ceil(2);
+    let mut rng_state = seed | 1;
+    let mut paths = Vec::with_capacity(n_paths);
+
+    for _ in 0..n_full {
+        let mut anti_state = rng_state;
+        for &antithetic in &[false, true] {
+            if paths.len() >= n_paths {
+                break;
+            }
+            let st = if antithetic { &mut anti_state } else { &mut rng_state };
+            let mut spot = vec![0.0; steps + 1];
+            spot[0] = params.s0;
+            let mut ln_s = params.s0.ln();
+            let mut v = params.v0.max(0.0);
+
+            for i in 0..steps {
+                let u_v_raw = next_u01(st);
+                let u_v = if antithetic { 1.0 - u_v_raw } else { u_v_raw }.clamp(1e-12, 1.0 - 1e-12);
+                let u_a = next_u01(st);
+                let u_b = next_u01(st);
+                let (z_s_raw, _) = box_muller(u_a, u_b);
+                let z_s = if antithetic { -z_s_raw } else { z_s_raw };
+
+                let m = params.theta + (v - params.theta) * e_k;
+                let s2 = v * sigma_v * sigma_v * e_k / kappa * one_m_ek
+                    + params.theta * sigma_v * sigma_v / (2.0 * kappa) * one_m_ek * one_m_ek;
+                let psi = if m > 1e-12 { s2 / (m * m) } else { PSI_C + 1.0 };
+
+                let v_next = if psi <= PSI_C {
+                    let inv_psi = 2.0 / psi;
+                    let b2 = (inv_psi - 1.0 + (inv_psi * (inv_psi - 1.0)).max(0.0).sqrt()).max(0.0);
+                    let a = m / (1.0 + b2);
+                    let z_v = crate::sobol::inv_norm_cdf(u_v);
+                    a * (b2.sqrt() + z_v).powi(2)
+                } else {
+                    let p = (psi - 1.0) / (psi + 1.0);
+                    let beta = (1.0 - p) / m.max(1e-12);
+                    if u_v <= p {
+                        0.0
+                    } else {
+                        ((1.0 - p) / (1.0 - u_v)).ln() / beta
+                    }
+                };
+
+                let diff_var = (k3 * v + k4 * v_next).max(0.0);
+                ln_s += params.mu * dt + k0 + k1 * v + k2 * v_next + diff_var.sqrt() * z_s;
+                spot[i + 1] = ln_s.exp();
+                v = v_next;
+            }
+            paths.push(spot);
+        }
+    }
+    Ok(paths)
 }
 
 /// Heston implied vol from MC terminal prices via Black inversion (bisection).

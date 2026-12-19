@@ -58,6 +58,65 @@ pub fn correlated_gbm_paths(
     Ok(all_paths)
 }
 
+/// Generate correlated GBM paths evaluated on an arbitrary ascending time grid `times`
+/// (in years from `t = 0`). Returns `n_paths` paths, each with `n_assets` sub-paths of
+/// length `times.len() + 1` where index `0` is `t = 0` (`s0`) and index `k + 1` is `times[k]`.
+pub fn correlated_gbm_paths_on_grid(
+    assets: &[GbmPathParams],
+    corr: &[Vec<f64>],
+    times: &[f64],
+    n_paths: usize,
+    seed: u64,
+) -> Result<Vec<Vec<Vec<f64>>>, McError> {
+    if n_paths == 0 || assets.is_empty() {
+        return Err(McError::ZeroPaths);
+    }
+    if times.is_empty() {
+        return Err(McError::ZeroSteps);
+    }
+    let n_assets = assets.len();
+    let steps = times.len();
+    let l = cholesky_decompose(corr).map_err(|_e| McError::ZeroSteps)?;
+
+    let mut dts = Vec::with_capacity(steps);
+    let mut prev_t = 0.0;
+    for &t in times {
+        let dt = (t - prev_t).max(0.0);
+        dts.push(dt);
+        prev_t = t;
+    }
+
+    let mut rng_state = seed | 1;
+    let mut all_paths: Vec<Vec<Vec<f64>>> = Vec::with_capacity(n_paths);
+    for _ in 0..n_paths {
+        let mut asset_paths: Vec<Vec<f64>> = assets.iter().map(|a| vec![a.s0; steps + 1]).collect();
+        for (s, &dt) in dts.iter().enumerate() {
+            if dt <= 0.0 {
+                for ai in 0..n_assets {
+                    asset_paths[ai][s + 1] = asset_paths[ai][s];
+                }
+                continue;
+            }
+            let sqrt_dt = dt.sqrt();
+            let mut z_indep = Vec::with_capacity(n_assets);
+            for _ in 0..n_assets {
+                let u1 = next_u01(&mut rng_state);
+                let u2 = next_u01(&mut rng_state);
+                let (z, _) = box_muller(u1, u2);
+                z_indep.push(z);
+            }
+            let z_corr = apply_cholesky(&l, &z_indep);
+            for (ai, asset) in assets.iter().enumerate() {
+                let drift = (asset.drift - 0.5 * asset.vol * asset.vol) * dt;
+                let diff = asset.vol * sqrt_dt * z_corr[ai];
+                asset_paths[ai][s + 1] = asset_paths[ai][s] * (drift + diff).exp();
+            }
+        }
+        all_paths.push(asset_paths);
+    }
+    Ok(all_paths)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -13,6 +13,7 @@ path = "src/lib.rs"
 [dependencies]
 quant-surfaces = { workspace = true }
 quant-curves = { workspace = true }
+quant-calib = { workspace = true }
 serde = { workspace = true }
 chrono = { workspace = true }
 thiserror = { workspace = true }

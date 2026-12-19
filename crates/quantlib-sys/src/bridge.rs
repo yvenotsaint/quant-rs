@@ -14,6 +14,11 @@ pub mod ffi {
         pub rho: f64,
     }
 
+    pub struct QlSwapResult {
+        pub npv: f64,
+        pub fair_rate: f64,
+    }
+
     unsafe extern "C++" {
         include!("quantlib-sys/src/ql_bridge.h");
 
@@ -167,6 +172,139 @@ pub mod ffi {
             hazard_rate: f64,
             flat_rate: f64,
             tenor_years: i32,
+        ) -> f64;
+
+        fn ql_price_american_bs2002(
+            option_type: i32,
+            spot: f64,
+            strike: f64,
+            r: f64,
+            q: f64,
+            sigma: f64,
+            t_days: i32,
+        ) -> f64;
+
+        #[allow(clippy::too_many_arguments)]
+        fn ql_price_vanilla_swap(
+            val_y: i32,
+            val_m: i32,
+            val_d: i32,
+            tenor_years: i32,
+            notional: f64,
+            fixed_rate: f64,
+            fixed_freq: i32,
+            float_freq: i32,
+            flat_rate: f64,
+        ) -> QlSwapResult;
+
+        fn ql_price_swaption_black(
+            is_payer: bool,
+            expiry_years: i32,
+            tenor_years: i32,
+            strike: f64,
+            flat_rate: f64,
+            vol: f64,
+        ) -> f64;
+
+        fn ql_price_swaption_bachelier(
+            is_payer: bool,
+            expiry_years: i32,
+            tenor_years: i32,
+            strike: f64,
+            flat_rate: f64,
+            vol_n: f64,
+        ) -> f64;
+
+        fn ql_price_asian_geometric(
+            option_type: i32,
+            spot: f64,
+            strike: f64,
+            r: f64,
+            q: f64,
+            sigma: f64,
+            t_days: i32,
+        ) -> f64;
+
+        fn ql_price_lookback_floating(
+            option_type: i32,
+            spot: f64,
+            minmax: f64,
+            r: f64,
+            q: f64,
+            sigma: f64,
+            t_days: i32,
+        ) -> f64;
+
+        fn ql_price_lookback_fixed(
+            option_type: i32,
+            spot: f64,
+            strike: f64,
+            r: f64,
+            q: f64,
+            sigma: f64,
+            t_days: i32,
+        ) -> f64;
+
+        #[allow(clippy::too_many_arguments)]
+        fn ql_price_heston_analytic(
+            option_type: i32,
+            spot: f64,
+            strike: f64,
+            r: f64,
+            q: f64,
+            v0: f64,
+            kappa: f64,
+            theta: f64,
+            sigma_v: f64,
+            rho: f64,
+            t_days: i32,
+        ) -> f64;
+
+        fn ql_price_cap_black(
+            is_cap: bool,
+            tenor_years: i32,
+            strike: f64,
+            flat_rate: f64,
+            vol: f64,
+        ) -> f64;
+
+        fn ql_implied_vol_bs(
+            option_type: i32,
+            target_price: f64,
+            spot: f64,
+            strike: f64,
+            r: f64,
+            q: f64,
+            t_days: i32,
+        ) -> f64;
+
+        #[allow(clippy::too_many_arguments)]
+        fn ql_price_quanto_vanilla(
+            option_type: i32,
+            spot: f64,
+            strike: f64,
+            r_dom: f64,
+            r_for: f64,
+            q: f64,
+            sigma_s: f64,
+            sigma_fx: f64,
+            rho_s_fx: f64,
+            t_days: i32,
+        ) -> f64;
+
+        #[allow(clippy::too_many_arguments)]
+        fn ql_price_double_barrier(
+            option_type: i32,
+            is_knock_out: bool,
+            spot: f64,
+            strike: f64,
+            lower_barrier: f64,
+            upper_barrier: f64,
+            rebate: f64,
+            r: f64,
+            q: f64,
+            sigma: f64,
+            t_days: i32,
         ) -> f64;
     }
 }

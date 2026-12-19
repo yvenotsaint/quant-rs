@@ -312,6 +312,8 @@ pub fn futures_fair_value_greeks_with_kind(
             let delta = g;
             let rho = base * dg_dr;
             let theta = -base * dg_dt;
+            // Shifting continuous dividend yield `q` by +1 bp shifts net carry `(r - q)` by -1 bp.
+            let epsilon_q = -rho * 1e-4;
             Ok(Greeks {
                 price,
                 delta,
@@ -319,7 +321,7 @@ pub fn futures_fair_value_greeks_with_kind(
                 vega: 0.0,
                 theta,
                 rho,
-                epsilon_q: 0.0,
+                epsilon_q,
                 epsilon_discrete: 0.0,
             })
         }
@@ -340,6 +342,7 @@ pub fn futures_fair_value_greeks_with_kind(
             let gamma = -2.0 * g * g * inv_f3;
             let rho = (base * dg_dr) * inv_f2;
             let theta = -(base * dg_dt) * inv_f2;
+            let epsilon_q = -rho * 1e-4;
             Ok(Greeks {
                 price: forward,
                 delta,
@@ -347,7 +350,7 @@ pub fn futures_fair_value_greeks_with_kind(
                 vega: 0.0,
                 theta,
                 rho,
-                epsilon_q: 0.0,
+                epsilon_q,
                 epsilon_discrete: 0.0,
             })
         }
@@ -357,6 +360,38 @@ pub fn futures_fair_value_greeks_with_kind(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn epsilon_q_matches_1bp_dividend_yield_finite_difference() {
+        let spot = 100.0;
+        let r = 0.14;
+        let t = 0.25;
+        let g = futures_fair_value_greeks_with_kind(
+            spot,
+            r,
+            0.0,
+            0.0,
+            t,
+            FuturesCarryCompounding::Continuous,
+            FuturesContractKind::Linear,
+        )
+        .unwrap();
+        let dq = 1e-4;
+        let f_up =
+            futures_fair_value(spot, r - dq, 0.0, 0.0, t, FuturesCarryCompounding::Continuous)
+                .unwrap();
+        let f_dn =
+            futures_fair_value(spot, r + dq, 0.0, 0.0, t, FuturesCarryCompounding::Continuous)
+                .unwrap();
+        let fd_1bp = (f_up - f_dn) / 2.0;
+        assert!(
+            (g.epsilon_q - fd_1bp).abs() < 1e-8,
+            "epsilon_q={} fd_1bp={}",
+            g.epsilon_q,
+            fd_1bp
+        );
+        assert!(g.epsilon_q < 0.0);
+    }
 
     #[test]
     fn daily365_default_differs_slightly_from_continuous_one_year() {

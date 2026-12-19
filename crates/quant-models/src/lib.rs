@@ -28,6 +28,29 @@ pub enum OptionKind {
     Put,
 }
 
+/// Option settlement / margining convention.
+///
+/// - `Premium`: Upfront premium paid/received at trade date; payoff is discounted
+///   by `exp(-r * T)` (e.g. equity/index options, equity/FX OTC options).
+/// - `Margined`: Futures-style (margin-style) option with zero upfront premium and
+///   daily variation-margin settlement (e.g. MOEX FORTS options on futures).
+///   Undiscounted (`df = 1.0`, `rho = 0.0`), and under futures-style margining
+///   early exercise is never optimal so American == European undiscounted Black-76.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum MarginStyle {
+    #[default]
+    Premium,
+    Margined,
+}
+
+/// Discrete cash dividend scheduled at `time_years` (ACT/365F year fraction from
+/// valuation date) with cash amount `amount` in the underlying's pricing currency.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct DiscreteDividend {
+    pub time_years: f64,
+    pub amount: f64,
+}
+
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 pub struct Greeks {
     pub price: f64,
@@ -184,15 +207,26 @@ fn bs_option_price(
     if spot <= 0.0 || strike <= 0.0 {
         return Err(ModelError::BadInput);
     }
-    let var = sigma * sigma * t;
-    if var < 0.0 {
+    if sigma < 0.0 || t < 0.0 {
         return Err(ModelError::BadVariance);
+    }
+    if t == 0.0 {
+        return Ok(match kind {
+            OptionKind::Call => (spot - strike).max(0.0),
+            OptionKind::Put => (strike - spot).max(0.0),
+        });
+    }
+    let df_r = (-r * t).exp();
+    let df_q = (-q * t).exp();
+    if sigma == 0.0 {
+        return Ok(match kind {
+            OptionKind::Call => (spot * df_q - strike * df_r).max(0.0),
+            OptionKind::Put => (strike * df_r - spot * df_q).max(0.0),
+        });
     }
     let sqrt_t = t.sqrt();
     let d1 = ((spot / strike).ln() + (r - q + 0.5 * sigma * sigma) * t) / (sigma * sqrt_t);
     let d2 = d1 - sigma * sqrt_t;
-    let df_r = (-r * t).exp();
-    let df_q = (-q * t).exp();
     let price = match kind {
         OptionKind::Call => spot * df_q * norm_cdf(d1) - strike * df_r * norm_cdf(d2),
         OptionKind::Put => strike * df_r * norm_cdf(-d2) - spot * df_q * norm_cdf(-d1),
@@ -213,15 +247,80 @@ pub fn black_scholes(
     if spot <= 0.0 || strike <= 0.0 {
         return Err(ModelError::BadInput);
     }
-    let var = sigma * sigma * t;
-    if var < 0.0 {
+    if sigma < 0.0 || t < 0.0 {
         return Err(ModelError::BadVariance);
+    }
+    if t == 0.0 {
+        let (price, delta) = match kind {
+            OptionKind::Call => (
+                (spot - strike).max(0.0),
+                if spot > strike {
+                    1.0
+                } else if spot < strike {
+                    0.0
+                } else {
+                    0.5
+                },
+            ),
+            OptionKind::Put => (
+                (strike - spot).max(0.0),
+                if spot < strike {
+                    -1.0
+                } else if spot > strike {
+                    0.0
+                } else {
+                    -0.5
+                },
+            ),
+        };
+        return Ok(Greeks {
+            price,
+            delta,
+            ..Greeks::default()
+        });
+    }
+    let df_r = (-r * t).exp();
+    let df_q = (-q * t).exp();
+    if sigma == 0.0 {
+        let fwd_pv = spot * df_q;
+        let k_pv = strike * df_r;
+        let (price, delta, rho, theta) = match kind {
+            OptionKind::Call => {
+                if fwd_pv > k_pv {
+                    (
+                        fwd_pv - k_pv,
+                        df_q,
+                        strike * t * df_r,
+                        -r * k_pv + q * fwd_pv,
+                    )
+                } else {
+                    (0.0, 0.0, 0.0, 0.0)
+                }
+            }
+            OptionKind::Put => {
+                if k_pv > fwd_pv {
+                    (
+                        k_pv - fwd_pv,
+                        -df_q,
+                        -strike * t * df_r,
+                        r * k_pv - q * fwd_pv,
+                    )
+                } else {
+                    (0.0, 0.0, 0.0, 0.0)
+                }
+            }
+        };
+        return Ok(Greeks {
+            price,
+            delta,
+            theta,
+            rho,
+            ..Greeks::default()
+        });
     }
     let sqrt_t = t.sqrt();
     let d1 = ((spot / strike).ln() + (r - q + 0.5 * sigma * sigma) * t) / (sigma * sqrt_t);
     let d2 = d1 - sigma * sqrt_t;
-    let df_r = (-r * t).exp();
-    let df_q = (-q * t).exp();
 
     let (price, delta, rho) = match kind {
         OptionKind::Call => {
@@ -279,6 +378,51 @@ pub fn black_scholes(
     })
 }
 
+/// Black-Scholes price + Greeks for a European equity option with discrete cash
+/// dividends (escrowed-dividend spot adjustment `S* = S - sum_{0 < t_i <= T} D_i e^{-r t_i}`).
+///
+/// `epsilon_discrete` reports PV sensitivity to a +1% parallel shift in all
+/// in-window discrete dividend amounts via central finite difference.
+pub fn black_scholes_with_dividends(
+    kind: OptionKind,
+    spot: f64,
+    strike: f64,
+    r: f64,
+    q: f64,
+    sigma: f64,
+    t: f64,
+    dividends: &[DiscreteDividend],
+) -> Result<Greeks, ModelError> {
+    if dividends.is_empty() || t <= 0.0 {
+        return black_scholes(kind, spot, strike, r, q, sigma, t);
+    }
+    let pv_divs: f64 = dividends
+        .iter()
+        .filter(|d| d.time_years > 0.0 && d.time_years <= t && d.amount != 0.0)
+        .map(|d| d.amount * (-r * d.time_years).exp())
+        .sum();
+    if pv_divs == 0.0 {
+        return black_scholes(kind, spot, strike, r, q, sigma, t);
+    }
+    let s_adj = spot - pv_divs;
+    if s_adj <= 0.0 {
+        return Err(ModelError::BadInput);
+    }
+    let mut g = black_scholes(kind, s_adj, strike, r, q, sigma, t)?;
+    let bump = 0.01 * pv_divs;
+    let s_up_div = spot - (pv_divs + bump);
+    let s_dn_div = spot - (pv_divs - bump);
+    if s_up_div > 0.0 && s_dn_div > 0.0 {
+        if let (Ok(pu), Ok(pd)) = (
+            bs_option_price(kind, s_up_div, strike, r, q, sigma, t),
+            bs_option_price(kind, s_dn_div, strike, r, q, sigma, t),
+        ) {
+            g.epsilon_discrete = (pu - pd) / 2.0;
+        }
+    }
+    Ok(g)
+}
+
 /// Bachelier (normal-model) price + delta for options on a futures-like
 /// underlying that can go negative (e.g. crude futures spreads).
 pub fn bachelier(
@@ -289,10 +433,33 @@ pub fn bachelier(
     sigma: f64,
     t: f64,
 ) -> Result<Greeks, ModelError> {
-    if t <= 0.0 {
-        return Err(ModelError::BadInput);
+    if t < 0.0 || sigma < 0.0 {
+        return Err(ModelError::BadVariance);
     }
     let df = (-r * t).exp();
+    if t == 0.0 || sigma == 0.0 {
+        let diff = forward - strike;
+        let (price, delta) = match kind {
+            OptionKind::Call => (
+                df * diff.max(0.0),
+                if diff > 0.0 { df } else { 0.0 },
+            ),
+            OptionKind::Put => (
+                df * (-diff).max(0.0),
+                if diff < 0.0 { -df } else { 0.0 },
+            ),
+        };
+        return Ok(Greeks {
+            price,
+            delta,
+            gamma: 0.0,
+            vega: 0.0,
+            theta: r * price,
+            rho: -t * price,
+            epsilon_q: 0.0,
+            epsilon_discrete: 0.0,
+        });
+    }
     let sqrt_t = t.sqrt();
     let d = (forward - strike) / (sigma * sqrt_t);
     let (price, delta) = match kind {
@@ -307,31 +474,29 @@ pub fn bachelier(
     };
     let gamma = df * norm_pdf(d) / (sigma * sqrt_t);
     let vega = df * sqrt_t * norm_pdf(d);
+    let theta = r * price - df * sigma * norm_pdf(d) / (2.0 * sqrt_t);
     Ok(Greeks {
         price,
         delta,
         gamma,
         vega,
-        theta: 0.0,
+        theta,
         rho: -t * price,
         epsilon_q: 0.0,
         epsilon_discrete: 0.0,
     })
 }
 
-/// Black-76: futures-option model (options on forward/futures). Differs
-/// from Black-Scholes only in replacing spot with a discounted forward:
-/// price = e^-rT · [F·N(d1) − K·N(d2)], d1 = [ln(F/K) + ½σ²T] / (σ√T).
-///
-/// P1-QUANT-001: canonical kernel for eurodollar/SOFR options, FX options
-/// quoted against the forward, and commodity options.
-pub fn black_76(
+/// Black-76: futures-option model (options on forward/futures) with explicit
+/// `MarginStyle` support (`Premium` discounted vs `Margined` undiscounted).
+pub fn black_76_with_margin_style(
     kind: OptionKind,
     forward: f64,
     strike: f64,
     r: f64,
     sigma: f64,
     t: f64,
+    margin_style: MarginStyle,
 ) -> Result<Greeks, ModelError> {
     if forward <= 0.0 || strike <= 0.0 {
         return Err(ModelError::BadInput);
@@ -339,10 +504,73 @@ pub fn black_76(
     if sigma < 0.0 || t < 0.0 {
         return Err(ModelError::BadVariance);
     }
+    let eff_r = match margin_style {
+        MarginStyle::Premium => r,
+        MarginStyle::Margined => 0.0,
+    };
+    if t == 0.0 {
+        let (price, delta) = match kind {
+            OptionKind::Call => (
+                (forward - strike).max(0.0),
+                if forward > strike {
+                    1.0
+                } else if forward < strike {
+                    0.0
+                } else {
+                    0.5
+                },
+            ),
+            OptionKind::Put => (
+                (strike - forward).max(0.0),
+                if forward < strike {
+                    -1.0
+                } else if forward > strike {
+                    0.0
+                } else {
+                    -0.5
+                },
+            ),
+        };
+        return Ok(Greeks {
+            price,
+            delta,
+            ..Greeks::default()
+        });
+    }
+    let df = (-eff_r * t).exp();
+    if sigma == 0.0 {
+        let (price, delta) = match kind {
+            OptionKind::Call => {
+                if forward > strike {
+                    (df * (forward - strike), df)
+                } else {
+                    (0.0, 0.0)
+                }
+            }
+            OptionKind::Put => {
+                if strike > forward {
+                    (df * (strike - forward), -df)
+                } else {
+                    (0.0, 0.0)
+                }
+            }
+        };
+        let theta = eff_r * price;
+        let rho = match margin_style {
+            MarginStyle::Premium => -t * price,
+            MarginStyle::Margined => 0.0,
+        };
+        return Ok(Greeks {
+            price,
+            delta,
+            theta,
+            rho,
+            ..Greeks::default()
+        });
+    }
     let sqrt_t = t.sqrt();
     let d1 = ((forward / strike).ln() + 0.5 * sigma * sigma * t) / (sigma * sqrt_t);
     let d2 = d1 - sigma * sqrt_t;
-    let df = (-r * t).exp();
     let (price, delta) = match kind {
         OptionKind::Call => (
             df * (forward * norm_cdf(d1) - strike * norm_cdf(d2)),
@@ -355,18 +583,11 @@ pub fn black_76(
     };
     let gamma = df * norm_pdf(d1) / (forward * sigma * sqrt_t);
     let vega = forward * df * norm_pdf(d1) * sqrt_t;
-    let theta = match kind {
-        OptionKind::Call => {
-            -forward * df * norm_pdf(d1) * sigma / (2.0 * sqrt_t)
-                - r * df * (forward * norm_cdf(d1) - strike * norm_cdf(d2))
-        }
-        OptionKind::Put => {
-            -forward * df * norm_pdf(d1) * sigma / (2.0 * sqrt_t)
-                - r * df * (strike * norm_cdf(-d2) - forward * norm_cdf(-d1))
-        }
+    let theta = -forward * df * norm_pdf(d1) * sigma / (2.0 * sqrt_t) + eff_r * price;
+    let rho = match margin_style {
+        MarginStyle::Premium => -t * price,
+        MarginStyle::Margined => 0.0,
     };
-    // Black-76 has no spot ⇒ use −T · price for rho (classic ISDA form).
-    let rho = -t * price;
     Ok(Greeks {
         price,
         delta,
@@ -377,6 +598,18 @@ pub fn black_76(
         epsilon_q: 0.0,
         epsilon_discrete: 0.0,
     })
+}
+
+/// Black-76: discounted (premium-style) futures-option model.
+pub fn black_76(
+    kind: OptionKind,
+    forward: f64,
+    strike: f64,
+    r: f64,
+    sigma: f64,
+    t: f64,
+) -> Result<Greeks, ModelError> {
+    black_76_with_margin_style(kind, forward, strike, r, sigma, t, MarginStyle::Premium)
 }
 
 /// A single bond cashflow. `time_years` is the year-fraction from the
@@ -487,28 +720,171 @@ pub fn solve_ytm_flat(flows: &[BondCashflow], dirty_price: f64) -> Result<f64, M
 
 /// Solve for the flat quoted annual yield under `compounding` that reprices the
 /// bond to `dirty_price`.
+///
+/// For `Continuous` and all periodic compounding modes (`Annual`, `Semiannual`,
+/// `Quarterly`, `Monthly`, `Weekly`, `Daily365`, `Daily360`), solves in continuous
+/// yield space `r` (`PV(r) = sum(cf * exp(-r * t))`, which has no singularity at
+/// `y = -m` and handles ultra-short or distressed bonds cleanly), then converts
+/// `y = m * (exp(r / m) - 1)`. For `Simple`, uses a domain-guarded Newton + wide
+/// bracketed bisection solver.
 pub fn solve_ytm_compounded(
     flows: &[BondCashflow],
     dirty_price: f64,
     compounding: YieldCompounding,
 ) -> Result<f64, ModelError> {
-    if dirty_price <= 0.0 || flows.is_empty() {
+    if !dirty_price.is_finite() || dirty_price <= 0.0 || flows.is_empty() {
         return Err(ModelError::BadInput);
     }
-    let mut y = 0.05_f64; // initial guess 5%
+
+    if matches!(compounding, YieldCompounding::Continuous)
+        || compounding.periods_per_year().is_some()
+    {
+        let r = solve_ytm_continuous_robust(flows, dirty_price)?;
+        return match compounding {
+            YieldCompounding::Continuous => Ok(r),
+            _ => {
+                let m = compounding.periods_per_year().unwrap_or(1.0);
+                let ratio = (r / m).clamp(-35.0, 25.0);
+                let y = m * (ratio.exp() - 1.0);
+                if y.is_finite() {
+                    Ok(y)
+                } else {
+                    Err(ModelError::BadInput)
+                }
+            }
+        };
+    }
+
+    // YieldCompounding::Simple: PV(y) = sum(cf / (1 + y * t))
+    let t_max = flows
+        .iter()
+        .map(|cf| cf.time_years)
+        .fold(0.0_f64, f64::max)
+        .max(1e-9);
+    let y_min = -1.0 / t_max + 1e-9;
+
+    let mut y = 0.05_f64.max(y_min + 1e-4);
     for _ in 0..100 {
-        let r = bond_pv_flat_yield_compounded(flows, y, 0.0, compounding)?;
-        let diff = r.dirty_price - dirty_price;
-        if diff.abs() < 1e-10 {
-            return Ok(y);
+        if let Ok(r) = bond_pv_flat_yield_compounded(flows, y, 0.0, compounding) {
+            let diff = r.dirty_price - dirty_price;
+            if diff.abs() < 1e-10 {
+                return Ok(y);
+            }
+            let dp_dy = -r.modified_duration * r.dirty_price;
+            if !dp_dy.is_finite() || dp_dy.abs() < 1e-15 {
+                break;
+            }
+            let step = (diff / dp_dy).clamp(-0.5, 0.5);
+            let next = y - step;
+            y = if next <= y_min {
+                0.5 * (y + y_min)
+            } else {
+                next.min(1e9)
+            };
+        } else {
+            break;
         }
-        let dp_dy = -r.modified_duration * r.dirty_price;
-        if dp_dy.abs() < 1e-15 {
+    }
+
+    let mut lo = y_min;
+    let pv_lo = bond_pv_flat_yield_compounded(flows, lo, 0.0, compounding)?.dirty_price;
+    if (pv_lo - dirty_price).abs() < 1e-10 {
+        return Ok(lo);
+    }
+    if pv_lo < dirty_price {
+        return Err(ModelError::BadInput);
+    }
+
+    let mut hi = 1.0_f64.max(lo + 0.5);
+    loop {
+        let pv_hi = bond_pv_flat_yield_compounded(flows, hi, 0.0, compounding)?.dirty_price;
+        if (pv_hi - dirty_price).abs() < 1e-10 {
+            return Ok(hi);
+        }
+        if pv_hi < dirty_price {
+            break;
+        }
+        hi *= 2.0;
+        if hi > 1e12 {
             return Err(ModelError::BadInput);
         }
-        y -= diff / dp_dy;
     }
-    Err(ModelError::BadInput)
+
+    for _ in 0..140 {
+        let mid = 0.5 * (lo + hi);
+        let pv_mid = bond_pv_flat_yield_compounded(flows, mid, 0.0, compounding)?.dirty_price;
+        let diff = pv_mid - dirty_price;
+        if diff.abs() < 1e-10 || (hi - lo) < 1e-12 {
+            return Ok(mid);
+        }
+        if diff > 0.0 {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    Ok(0.5 * (lo + hi))
+}
+
+fn solve_ytm_continuous_robust(
+    flows: &[BondCashflow],
+    dirty_price: f64,
+) -> Result<f64, ModelError> {
+    let eval = |r: f64| -> (f64, f64) {
+        let mut pv = 0.0_f64;
+        let mut dpv = 0.0_f64;
+        for cf in flows {
+            let x = (-r * cf.time_years).clamp(-700.0, 700.0);
+            let term = cf.amount * x.exp();
+            pv += term;
+            dpv -= cf.time_years * term;
+        }
+        (pv, dpv)
+    };
+
+    let mut r = 0.05_f64;
+    for _ in 0..80 {
+        let (pv, dpv) = eval(r);
+        let diff = pv - dirty_price;
+        if diff.abs() < 1e-10 * dirty_price.max(1.0) {
+            return Ok(r);
+        }
+        if !dpv.is_finite() || dpv.abs() < 1e-18 {
+            break;
+        }
+        let step = (diff / dpv).clamp(-5.0, 5.0);
+        r = (r - step).clamp(-500.0, 500.0);
+    }
+
+    let mut lo = -1.0_f64;
+    while eval(lo).0 < dirty_price {
+        lo *= 2.0;
+        if lo < -10_000.0 {
+            return Err(ModelError::BadInput);
+        }
+    }
+    let mut hi = 1.0_f64;
+    while eval(hi).0 > dirty_price {
+        hi *= 2.0;
+        if hi > 10_000.0 {
+            return Err(ModelError::BadInput);
+        }
+    }
+
+    for _ in 0..140 {
+        let mid = 0.5 * (lo + hi);
+        let pv_mid = eval(mid).0;
+        let diff = pv_mid - dirty_price;
+        if diff.abs() < 1e-10 * dirty_price.max(1.0) || (hi - lo) < 1e-12 {
+            return Ok(mid);
+        }
+        if diff > 0.0 {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    Ok(0.5 * (lo + hi))
 }
 
 /// Day-count conventions for accrued interest.
@@ -546,12 +922,18 @@ pub fn accrued_interest(
     }
 
     let days_accrued = (settlement - last_coupon).num_days() as f64;
+    let period_days = (next_coupon - last_coupon).num_days() as f64;
+    let periods_per_year = if period_days > 0.0 {
+        (365.25 / period_days).round().max(1.0)
+    } else {
+        1.0
+    };
+    let annual_coupon = coupon_amount * periods_per_year;
 
     match day_count {
-        AccruedDayCount::Actual365 => coupon_amount * days_accrued / 365.0,
-        AccruedDayCount::Actual360 => coupon_amount * days_accrued / 360.0,
+        AccruedDayCount::Actual365 => annual_coupon * days_accrued / 365.0,
+        AccruedDayCount::Actual360 => annual_coupon * days_accrued / 360.0,
         AccruedDayCount::ActualActualIcma => {
-            let period_days = (next_coupon - last_coupon).num_days() as f64;
             if period_days <= 0.0 {
                 return 0.0;
             }
@@ -568,9 +950,14 @@ pub fn accrued_interest(
             let days_30_360 = 360.0 * (settlement.year() - last_coupon.year()) as f64
                 + 30.0 * (settlement.month() as i32 - last_coupon.month() as i32) as f64
                 + (d2 - d1);
-            coupon_amount * days_30_360 / 360.0
+            annual_coupon * days_30_360 / 360.0
         }
     }
+}
+
+/// MOEX/CBR kopeck rounding for per-bond accrued interest (NKD): 2 decimal places.
+pub fn round_moex_nkd(nkd: f64) -> f64 {
+    (nkd * 100.0).round() / 100.0
 }
 
 /// High-level bond analytics: given the **clean price** (market quote) plus
@@ -731,9 +1118,9 @@ pub fn fx_forward_pv(
     Ok(notional_base * (f - contract_rate) * (-r_quote * t).exp())
 }
 
-/// FX swap = spot leg + forward leg. Returns the PV of the far leg in
-/// base-currency units (the near leg is spot and its PV is trivially
-/// the notional). P2-QUANT-013.
+/// Single-leg far-side FX swap PV in **quote-currency** units (legacy helper
+/// when the near leg has already settled or is spot at current market).
+/// Returns `0.0` when `t_far <= 0.0` (matured/settled). P2-QUANT-013.
 pub fn fx_swap_pv(
     notional_base: f64,
     spot_rate: f64,
@@ -743,7 +1130,7 @@ pub fn fx_swap_pv(
     t_far: f64,
 ) -> Result<f64, ModelError> {
     if t_far <= 0.0 {
-        return Err(ModelError::BadInput);
+        return Ok(0.0);
     }
     let far = fx_forward_pv(
         notional_base,
@@ -754,6 +1141,49 @@ pub fn fx_swap_pv(
         t_far,
     )?;
     Ok(far)
+}
+
+/// Full 2-leg FX swap PV in **quote-currency** units for a Buy/Sell swap
+/// (`notional_base > 0` = buy base at `near_rate` on `t_near`, sell base at
+/// `far_rate` on `t_far`; pass negative `notional_base` for Sell/Buy).
+pub fn fx_swap_two_leg_pv(
+    notional_base: f64,
+    near_rate: f64,
+    far_rate: f64,
+    spot_rate: f64,
+    r_base: f64,
+    r_quote: f64,
+    t_near: f64,
+    t_far: f64,
+) -> Result<f64, ModelError> {
+    if spot_rate <= 0.0 || !spot_rate.is_finite() {
+        return Err(ModelError::BadInput);
+    }
+    if t_far <= 0.0 {
+        return Ok(0.0);
+    }
+    let pv_near = if t_near > 0.0 {
+        fx_forward_pv(notional_base, near_rate, spot_rate, r_base, r_quote, t_near)?
+    } else {
+        0.0
+    };
+    let pv_far = fx_forward_pv(-notional_base, far_rate, spot_rate, r_base, r_quote, t_far)?;
+    Ok(pv_near + pv_far)
+}
+
+/// Implied continuous quote-currency rate from FX spot, swap points (`F - S`),
+/// base-currency rate `r_base`, and year fraction `t > 0`:
+/// `r_quote = r_base + ln((spot + swap_points) / spot) / t`.
+pub fn implied_quote_rate_from_fx_swap_points(
+    spot: f64,
+    swap_points: f64,
+    r_base: f64,
+    t: f64,
+) -> Result<f64, ModelError> {
+    if spot <= 0.0 || t <= 0.0 || spot + swap_points <= 0.0 {
+        return Err(ModelError::BadInput);
+    }
+    Ok(r_base + ((spot + swap_points) / spot).ln() / t)
 }
 
 /// Cross-currency swap PV (P2-QUANT-002). Receives `leg_a` in currency
@@ -1002,22 +1432,26 @@ pub fn window_barrier_up_out_call_mc(
     if paths.is_empty() || grid.is_empty() {
         return 0.0;
     }
+    let Some(&t_mat) = grid.last() else {
+        return 0.0;
+    };
     let n = paths.len() as f64;
-    let t_mat = *grid.last().unwrap();
     let mut payoff_sum = 0.0;
     for path in paths {
+        let Some(&terminal) = path.last() else {
+            continue;
+        };
         let mut knocked = false;
         for (i, &t) in grid.iter().enumerate() {
             if t < window_start || t > window_end {
                 continue;
             }
-            if path[i] >= barrier {
+            if path.get(i).copied().is_some_and(|s| s >= barrier) {
                 knocked = true;
                 break;
             }
         }
         if !knocked {
-            let terminal = *path.last().unwrap();
             payoff_sum += (terminal - strike).max(0.0);
         }
     }
@@ -1031,11 +1465,16 @@ pub fn asian_call_mc(paths: &[Vec<f64>], grid: &[f64], strike: f64, r: f64) -> f
     if paths.is_empty() || grid.is_empty() {
         return 0.0;
     }
+    let Some(&t_mat) = grid.last() else {
+        return 0.0;
+    };
     let n_paths = paths.len() as f64;
     let n_obs = grid.len() as f64;
-    let t_mat = *grid.last().unwrap();
     let mut payoff_sum = 0.0;
     for path in paths {
+        if path.is_empty() {
+            continue;
+        }
         let avg = path.iter().sum::<f64>() / n_obs;
         payoff_sum += (avg - strike).max(0.0);
     }
@@ -1051,15 +1490,18 @@ pub fn rainbow_max2_call_mc(
     strike: f64,
     r: f64,
 ) -> f64 {
-    if paths_s1.is_empty() || paths_s1.len() != paths_s2.len() {
+    if paths_s1.is_empty() || paths_s1.len() != paths_s2.len() || grid.is_empty() {
         return 0.0;
     }
+    let Some(&t_mat) = grid.last() else {
+        return 0.0;
+    };
     let n = paths_s1.len() as f64;
-    let t_mat = *grid.last().unwrap();
     let mut sum = 0.0;
     for (p1, p2) in paths_s1.iter().zip(paths_s2) {
-        let s1 = *p1.last().unwrap();
-        let s2 = *p2.last().unwrap();
+        let (Some(&s1), Some(&s2)) = (p1.last(), p2.last()) else {
+            continue;
+        };
         sum += (s1.max(s2) - strike).max(0.0);
     }
     (-r * t_mat).exp() * sum / n
@@ -1116,17 +1558,21 @@ pub mod asian;
 pub mod barrier_full;
 pub mod basis_swap;
 pub mod bjerksund;
+pub mod bond_models;
 pub mod bond_zspread;
 pub mod capfloor;
 pub mod credit_re;
 pub mod dividend_swap;
+pub mod double_barrier;
 pub mod futures;
 pub mod garman_kohlhagen;
+pub mod heston_analytic;
 pub mod inflation;
 pub mod inverse_option;
 pub mod lookback;
 pub mod margrabe;
 pub mod perp;
+pub mod quanto;
 pub mod repo;
 pub mod sabr_re;
 #[cfg(feature = "simd")]
@@ -1481,13 +1927,14 @@ mod tests {
 
     #[test]
     fn accrued_interest_actual365() {
-        // 182 days since last coupon, 35 RUB coupon (7% * 1000 / 2)
-        // Accrued = 35 * 182 / 365 ≈ 17.45
+        // 181 days since last coupon, 35 RUB semi-annual coupon (7% * 1000 / 2 -> 70 RUB/yr)
+        // Accrued = 70 * 181 / 365 ≈ 34.7123 (MOEX rounded: 34.71)
         let last = NaiveDate::from_ymd_opt(2026, 2, 3).unwrap();
-        let sett = NaiveDate::from_ymd_opt(2026, 8, 4).unwrap(); // ~182 days later
+        let sett = NaiveDate::from_ymd_opt(2026, 8, 3).unwrap();
         let next = NaiveDate::from_ymd_opt(2026, 8, 3).unwrap();
         let ai = accrued_interest(last, sett, next, 35.0, AccruedDayCount::Actual365);
-        assert!(ai > 17.0 && ai < 18.0, "accrued={ai}");
+        assert!(ai > 34.7 && ai < 34.75, "accrued={ai}");
+        assert_eq!(round_moex_nkd(ai), 34.71);
     }
 
     #[test]

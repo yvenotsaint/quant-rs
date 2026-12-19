@@ -8,6 +8,7 @@ pub struct CnScheme {
     pub dx: f64,
     pub dt: f64,
     pub rate: f64,
+    pub dividend_yield: f64,
     pub vol: f64,
     pub n_price: usize,
     pub n_time: usize,
@@ -15,10 +16,7 @@ pub struct CnScheme {
 }
 
 impl CnScheme {
-    /// Build a new CN scheme for BS PDE.
-    ///
-    /// `payoff_fn`: terminal payoff at each grid point.
-    /// `bc_lower`, `bc_upper`: Dirichlet boundary values.
+    /// Build a new CN scheme for BS PDE with zero dividend yield (`q = 0.0`).
     pub fn new(
         strike: f64,
         rate: f64,
@@ -29,9 +27,25 @@ impl CnScheme {
         s_max_mult: f64,
         payoff_fn: impl Fn(f64) -> f64,
     ) -> Self {
+        Self::new_with_yield(strike, rate, 0.0, vol, expiry, n_price, n_time, s_max_mult, payoff_fn)
+    }
+
+    /// Build a new CN scheme for BS PDE with continuous dividend yield `q`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_with_yield(
+        strike: f64,
+        rate: f64,
+        dividend_yield: f64,
+        vol: f64,
+        expiry: f64,
+        n_price: usize,
+        n_time: usize,
+        s_max_mult: f64,
+        payoff_fn: impl Fn(f64) -> f64,
+    ) -> Self {
         let s_max = s_max_mult * strike;
-        let dx = s_max / n_price as f64;
-        let dt = expiry / n_time as f64;
+        let dx = if n_price > 0 { s_max / n_price as f64 } else { 0.0 };
+        let dt = if n_time > 0 { expiry / n_time as f64 } else { 0.0 };
         let mut v = vec![0.0; n_price + 1];
         for i in 0..=n_price {
             let s = i as f64 * dx;
@@ -42,6 +56,7 @@ impl CnScheme {
             dx,
             dt,
             rate,
+            dividend_yield,
             vol,
             n_price,
             n_time,
@@ -49,13 +64,24 @@ impl CnScheme {
         }
     }
 
-    /// Step backwards one time step.
-    pub fn step(&mut self, bc_lower: f64, bc_upper: f64) -> Result<(), PdeError> {
+    /// Step backwards one time step with configurable implicit weight `theta`
+    /// (`theta = 0.5` for Crank-Nicolson, `theta = 1.0` for fully-implicit Euler).
+    pub fn step_theta(
+        &mut self,
+        theta: f64,
+        dt: f64,
+        bc_lower: f64,
+        bc_upper: f64,
+    ) -> Result<(), PdeError> {
         let m = self.n_price;
+        if m < 3 || self.dx <= 0.0 || !dt.is_finite() || dt <= 0.0 {
+            return Err(PdeError::TooSmall);
+        }
         let sigma2 = self.vol * self.vol;
         let dx = self.dx;
-        let dt = self.dt;
         let r = self.rate;
+        let drift = r - self.dividend_yield;
+        let one_minus_theta = 1.0 - theta;
 
         let n_inner = m - 1;
         let mut a = vec![0.0; n_inner];
@@ -66,13 +92,17 @@ impl CnScheme {
         for i in 1..m {
             let s = i as f64 * dx;
             let alpha = 0.5 * sigma2 * s * s / (dx * dx);
-            let beta = 0.5 * r * s / dx;
-            let ai = 0.5 * dt * (-alpha + beta);
-            let bi = 1.0 + dt * (alpha + 0.5 * r);
-            let ci = -0.5 * dt * (alpha + beta);
-            let ai_rhs = -0.5 * dt * (-alpha + beta);
-            let bi_rhs = 1.0 - dt * (alpha + 0.5 * r);
-            let ci_rhs = 0.5 * dt * (alpha + beta);
+            let beta = 0.5 * drift * s / dx;
+
+            // Spatial operator L[V]_i = (alpha - beta)*V_{i-1} - (2*alpha + r)*V_i + (alpha + beta)*V_{i+1}
+            // (I - theta*dt*L) V^{n+1} = (I + (1-theta)*dt*L) V^n
+            let ai = -theta * dt * (alpha - beta);
+            let bi = 1.0 + theta * dt * (2.0 * alpha + r);
+            let ci = -theta * dt * (alpha + beta);
+
+            let ai_rhs = one_minus_theta * dt * (alpha - beta);
+            let bi_rhs = 1.0 - one_minus_theta * dt * (2.0 * alpha + r);
+            let ci_rhs = one_minus_theta * dt * (alpha + beta);
 
             let idx = i - 1;
             a[idx] = ai;
@@ -97,6 +127,16 @@ impl CnScheme {
         Ok(())
     }
 
+    /// Step backwards one Crank-Nicolson (`theta = 0.5`) time step.
+    pub fn step(&mut self, bc_lower: f64, bc_upper: f64) -> Result<(), PdeError> {
+        self.step_theta(0.5, self.dt, bc_lower, bc_upper)
+    }
+
+    /// Step backwards one fully-implicit Euler (`theta = 1.0`) time step (used by Rannacher smoothing).
+    pub fn step_implicit(&mut self, dt: f64, bc_lower: f64, bc_upper: f64) -> Result<(), PdeError> {
+        self.step_theta(1.0, dt, bc_lower, bc_upper)
+    }
+
     /// Run the full backward solve.
     pub fn solve(&mut self, bc_lower: f64, bc_upper: f64) -> Result<(), PdeError> {
         for _ in 0..self.n_time {
@@ -107,8 +147,9 @@ impl CnScheme {
 
     /// Run the full backward solve with discrete barrier monitoring.
     ///
-    /// At each time step whose time falls on an `observation_dates` entry,
-    /// `apply_barrier()` is called on the value grid.
+    /// Steps backward from `T` to `0`, applying the barrier at each matching `observation_dates`
+    /// entry. For knock-in options (`!is_knockout`), uses the exact in-out parity decomposition
+    /// `KnockIn = Vanilla - KnockOut` (instead of setting breached nodes to intrinsic).
     pub fn solve_with_barrier(
         &mut self,
         bc_lower: f64,
@@ -117,25 +158,46 @@ impl CnScheme {
         observation_dates: &[f64],
         is_knockout: bool,
     ) -> Result<(), PdeError> {
+        if !is_knockout {
+            // Exact parity: KnockIn = Vanilla - KnockOut
+            let mut vanilla = Self {
+                rate: self.rate,
+                dividend_yield: self.dividend_yield,
+                vol: self.vol,
+                s_max: self.s_max,
+                n_price: self.n_price,
+                n_time: self.n_time,
+                dx: self.dx,
+                dt: self.dt,
+                v: self.v.clone(),
+            };
+            vanilla.solve(bc_lower, bc_upper)?;
+            self.solve_with_barrier(bc_lower, bc_upper, barrier, observation_dates, true)?;
+            for (v_ki, v_van) in self.v.iter_mut().zip(vanilla.v.iter()) {
+                *v_ki = (*v_van - *v_ki).max(0.0);
+            }
+            return Ok(());
+        }
+
         let dx = self.dx;
         let n_price = self.n_price;
         let grid: Vec<f64> = (0..=n_price).map(|i| i as f64 * dx).collect();
-        let strike_approx = dx * n_price as f64 * 0.5;
-        let payoff_fn = move |s: f64| -> f64 { (s - strike_approx).max(0.0) };
         let dt = self.dt;
+        let total_t = self.n_time as f64 * dt;
 
         for step_idx in 0..self.n_time {
-            let t = (step_idx as f64) * dt;
             self.step(bc_lower, bc_upper)?;
+            // Backward time after taking step_idx + 1 steps from T
+            let t = total_t - ((step_idx + 1) as f64) * dt;
 
             for &obs_t in observation_dates {
-                if (t - obs_t).abs() < dt * 0.5 {
+                if (t - obs_t).abs() < dt * 0.5 + 1e-12 {
                     crate::discrete_barrier::apply_barrier(
                         &mut self.v,
                         &grid,
                         barrier,
-                        is_knockout,
-                        payoff_fn,
+                        true,
+                        |_| 0.0,
                     );
                     break;
                 }

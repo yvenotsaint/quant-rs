@@ -17,3 +17,4 @@ thiserror = { workspace = true }
 rust_decimal = { workspace = true }
 chrono = { workspace = true }
 rand = "0.8"
+quant-calib = { workspace = true }

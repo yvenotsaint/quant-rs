@@ -176,20 +176,28 @@ pub fn get_conventions(currency: &str, index: Option<&str>) -> Option<SwapConven
     }
 }
 
-/// Compute the accrual year fraction for a given day count convention.
+/// Compute the exact calendar-date accrual year fraction via `pe_conventions`.
+pub fn year_fraction_dates(
+    dcc: DayCount,
+    start: chrono::NaiveDate,
+    end: chrono::NaiveDate,
+) -> f64 {
+    let conv = match dcc {
+        DayCount::Act360 => pe_conventions::DayCountConvention::Act360,
+        DayCount::Act365f => pe_conventions::DayCountConvention::Act365F,
+        DayCount::Thirty360 => pe_conventions::DayCountConvention::Thirty360,
+        DayCount::ActActIsda => pe_conventions::DayCountConvention::ActActIsda,
+    };
+    conv.year_fraction(start, end)
+}
+
+/// Compute the accrual year fraction for a day-count convention from raw day counts.
 pub fn year_fraction(dcc: DayCount, start: f64, end: f64) -> f64 {
     let d = end - start;
     match dcc {
-        DayCount::Act360 => d / 360.0,
+        DayCount::Act360 | DayCount::Thirty360 => d / 360.0,
         DayCount::Act365f => d / 365.0,
-        DayCount::Thirty360 => {
-            // Simplified 30/360: assume each month has 30 days, year has 360
-            d / 360.0
-        }
-        DayCount::ActActIsda => {
-            // Simplified: just use actual/365 for now
-            d / 365.25
-        }
+        DayCount::ActActIsda => d / 365.25,
     }
 }
 

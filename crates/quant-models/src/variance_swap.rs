@@ -24,13 +24,25 @@ pub fn variance_swap_replication(
         return Ok(0.0);
     }
 
+    if df <= 0.0 || forward <= 0.0 {
+        return Err(ModelError::BadInput);
+    }
+
+    // Carr-Madan / CBOE VIX log-strip replication:
+    // K_0 is the highest strike <= forward (or strikes[0] if all strikes > forward).
+    let k0 = strikes
+        .iter()
+        .copied()
+        .filter(|&k| k <= forward)
+        .fold(strikes[0], f64::max);
+
     let sum: f64 = strikes
         .iter()
         .zip(weights.iter())
         .map(|(&k, &w)| w / (k * k))
         .sum();
 
-    let variance = 2.0 / t * (df * sum - ((forward / strikes[0]).ln()));
+    let variance = (2.0 / t) * (sum / df) - ((forward / k0 - 1.0).powi(2)) / t;
     Ok(variance.max(0.0))
 }
 

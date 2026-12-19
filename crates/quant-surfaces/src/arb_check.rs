@@ -36,14 +36,26 @@ fn erf(x: f64) -> f64 {
 }
 
 /// Check butterfly spread (convexity of call prices in strike) and calendar spread
-/// (call prices non-decreasing in expiry) arbitrage.
+/// (call prices non-decreasing in expiry) arbitrage using the median strike as forward proxy.
 pub fn check_arbitrage(strikes: &[f64], vols_by_expiry: &[(f64, Vec<f64>)]) -> ArbCheckResult {
+    let forward = if strikes.is_empty() {
+        100.0
+    } else {
+        strikes[strikes.len() / 2]
+    };
+    check_arbitrage_with_forward(strikes, vols_by_expiry, forward)
+}
+
+/// Check butterfly spread and calendar spread arbitrage for an explicit `forward`.
+pub fn check_arbitrage_with_forward(
+    strikes: &[f64],
+    vols_by_expiry: &[(f64, Vec<f64>)],
+    forward: f64,
+) -> ArbCheckResult {
     let mut max_butterfly = 0.0_f64;
     let mut butterfly_arb = false;
     let mut max_calendar = 0.0_f64;
     let mut calendar_arb = false;
-
-    let forward = 100.0;
 
     for &(expiry, ref vols) in vols_by_expiry {
         if strikes.len() < 3 || vols.len() < 3 {
