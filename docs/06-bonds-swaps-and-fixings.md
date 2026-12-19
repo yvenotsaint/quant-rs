@@ -86,6 +86,11 @@ See the full bootstrap + swap valuation example:
 cargo run -p quant-rs --example curve_bootstrap_and_swap
 ```
 
+## Callable & Convertible Bonds (`v0.2.0`)
+
+- **`CallableFixedRateBond` (`TreeCallableFixedRateBondEngine`)**: wraps a `FixedRateBond` with a `Vec<CallabilityEntry>` (call and/or put exercise dates & clean strike prices) and values the embedded American/Bermudan option on a Hull-White 1F trinomial short-rate tree.
+- **`ConvertibleFixedRateBond` (`TsiveriotisFernandesEngine`)**: splits the convertible bond value at every CRR binomial node into equity value (discounted at the risk-free rate `r`) and cash-only bond floor (discounted at `r + credit_spread`), accurately capturing credit-risky conversion optionality.
+
 ## How This Differs from C++ QuantLib (`quantlibguide.com`)
 
 In C++ QuantLib, historical fixings live in the global `IndexManager::instance()` singleton, which means concurrent tests or multi-date backtests can pollute each other's fixing history.

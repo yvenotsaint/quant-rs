@@ -17,6 +17,12 @@
 
 # Credit, Structured Products & Verification
 
-- [Chapter 8: Credit Curves & CDS](08-credit-and-cds.md)
+- [Chapter 8: Credit Curves, CDS, CDO & CDS Options](08-credit-and-cds.md)
 - [Chapter 9: Structured Products & Declarative Payoff DSL](09-structured-products-payoff-dsl.md)
 - [Chapter 10: The QuantLib C++ v1.38 Parity Oracle](10-quantlib-parity-oracle.md)
+
+# Advanced Models, Crypto & XVA (`v0.2.0` – `v0.3.0`)
+
+- [Chapter 11: Stochastic Volatility, Heston-SLV & Exotics](11-stochastic-vol-slv-and-exotics.md)
+- [Chapter 12: Inverse Crypto Derivatives](12-inverse-crypto-derivatives.md)
+- [Chapter 13: Two-Factor Rates (G2++ / HW2F) & Monte Carlo XVA](13-two-factor-rates-and-xva.md)
