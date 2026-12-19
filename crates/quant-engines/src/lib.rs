@@ -10,21 +10,25 @@ pub mod rates;
 pub mod tree;
 
 pub use credit::{
-    BlackCdsOptionEngine, GaussianLhpCdoEngine, IsdaCdsEngine, MidpointCdsEngine,
-    PayoffDslMcEngine,
+    BlackCdsOptionEngine, GaussianCopulaNthToDefaultEngine, GaussianLhpCdoEngine, IsdaCdsEngine,
+    MidpointCdsEngine, PayoffDslMcEngine, RiskyBondEngine,
 };
 pub use options::{
-    AnalyticAsianEngine, AnalyticBachelierEngine, AnalyticBlack76Engine,
-    AnalyticBlackScholesEngine, AnalyticDoubleBarrierEngine, AnalyticHestonEngine,
-    AnalyticInverseOptionEngine, AnalyticLookbackEngine, AnalyticQuantoEngine,
-    AnalyticVarianceSwapEngine, BjerksundStenslandEngine, Fd1dCrankNicolsonEngine,
-    FdBlackScholesBarrierEngine, FdHestonVanillaEngine, McAmericanEngine, McGbmEngine,
-    McLocalVolEngine,
+    AnalyticAsianEngine, AnalyticBachelierEngine, AnalyticBatesEngine, AnalyticBlack76Engine,
+    AnalyticBlackScholesEngine, AnalyticChooserEngine, AnalyticDoubleBarrierEngine,
+    AnalyticForwardStartEngine, AnalyticHestonEngine, AnalyticInverseBarrierEngine,
+    AnalyticInverseFutureEngine, AnalyticInverseOptionEngine, AnalyticInversePerpetualEngine,
+    AnalyticLookbackEngine, AnalyticQuantoEngine, AnalyticVarianceSwapEngine,
+    BjerksundStenslandEngine, Fd1dCrankNicolsonEngine, FdBlackScholesBarrierEngine,
+    FdDividendAmericanEngine, FdHestonVanillaEngine, HestonInverseOptionEngine, KirkSpreadEngine,
+    McAmericanEngine, McGbmEngine, McLocalVolEngine,
 };
 pub use rates::{
     BachelierCapFloorEngine, BachelierSwaptionEngine, BlackCapFloorEngine, BlackSwaptionEngine,
-    DiscountingBondEngine, DiscountingFraEngine, DiscountingSwapEngine, Hw1fBermudanSwaptionEngine,
-    TreeCallableFixedRateBondEngine,
+    ConvexityOvernightFutureEngine, DiscountingBondEngine, DiscountingFraEngine,
+    DiscountingInflationSwapEngine, DiscountingSwapEngine, DiscountingXccySwapEngine,
+    HaganCmsEngine, Hw1fBermudanSwaptionEngine, TreeCallableFixedRateBondEngine,
+    TsiveriotisFernandesEngine,
 };
 pub use tree::{BinomialTreeEngine, BinomialTreeKind};
 
@@ -713,5 +717,317 @@ mod tests {
         };
         let cdso_res = BlackCdsOptionEngine.price(&cdso, &ctx).unwrap();
         assert!(cdso_res.npv > 0.0 && cdso_res.result("forward_spread").unwrap() > 0.01);
+    }
+
+    #[test]
+    fn wave7_ql_and_inverse_engines_smoke_and_consistency() {
+        use quant_instruments::{
+            BarrierKind, ChooserOption, CmsCoupon, ConvertibleFixedRateBond, CrossCurrencySwap,
+            DividendAmericanOption, ForwardStartOption, InverseBarrierOption, InverseFuture,
+            InverseOption, InversePerpetual, NthToDefaultBasket, OvernightIndexFuture,
+            SpreadOption, ZeroCouponInflationSwap,
+        };
+        use quant_models::bates::BatesParams;
+        use quant_models::heston_analytic::HestonAnalyticParams;
+        use quant_models::DiscreteDividend;
+
+        let d0 = NaiveDate::from_ymd_opt(2026, 1, 1).unwrap();
+        let d6m = NaiveDate::from_ymd_opt(2026, 7, 2).unwrap();
+        let d1 = NaiveDate::from_ymd_opt(2027, 1, 1).unwrap();
+        let d2 = NaiveDate::from_ymd_opt(2028, 1, 1).unwrap();
+        let d5 = NaiveDate::from_ymd_opt(2031, 1, 1).unwrap();
+
+        let ctx = MarketContext::new(d0)
+            .with_spot("EQ", 100.0)
+            .with_spot("EQ2", 95.0)
+            .with_spot("EURUSD", 1.10)
+            .with_spot("BTC", 100_000.0)
+            .with_curve("USD", Arc::new(FlatCurve::new(0.05)))
+            .with_curve("EUR", Arc::new(FlatCurve::new(0.03)))
+            .with_curve("DIV", Arc::new(FlatCurve::new(0.02)))
+            .with_curve("CPI", Arc::new(FlatCurve::new(0.025)))
+            .with_curve("BTC_YIELD", Arc::new(FlatCurve::new(0.03)))
+            .with_vol_surface("EQ_VOL", Arc::new(FlatVol { sigma: 0.20 }))
+            .with_vol_surface("EQ2_VOL", Arc::new(FlatVol { sigma: 0.25 }))
+            .with_vol_surface("SW_VOL", Arc::new(FlatVol { sigma: 0.25 }))
+            .with_vol_surface("BTC_VOL", Arc::new(FlatVol { sigma: 0.60 }))
+            .with_hazard_curve(
+                "NAME1",
+                Arc::new(HazardCurve::new(vec![1.0, 5.0], vec![0.02, 0.02]).unwrap()),
+            )
+            .with_hazard_curve(
+                "NAME2",
+                Arc::new(HazardCurve::new(vec![1.0, 5.0], vec![0.03, 0.03]).unwrap()),
+            )
+            .with_hazard_curve(
+                "NAME3",
+                Arc::new(HazardCurve::new(vec![1.0, 5.0], vec![0.025, 0.025]).unwrap()),
+            );
+
+        // 1. Bates Engine (matches Heston when lambda=0; jumps lift OTM put)
+        let eu_put = EuropeanOption {
+            kind: OptionKind::Put,
+            strike: 90.0,
+            expiry: d1,
+            day_count: DayCountConvention::Act365F,
+            spot_id: SpotId::from("EQ"),
+            discount_curve_id: CurveId::from("USD"),
+            dividend_curve_id: Some(CurveId::from("DIV")),
+            vol_surface_id: VolSurfaceId::from("EQ_VOL"),
+        };
+        let bates_res = AnalyticBatesEngine {
+            params: BatesParams {
+                v0: 0.04,
+                kappa: 1.5,
+                theta: 0.04,
+                sigma_v: 0.30,
+                rho: -0.6,
+                lambda: 0.5,
+                nu: -0.10,
+                delta: 0.20,
+            },
+        }
+        .price(&eu_put, &ctx)
+        .unwrap();
+        assert!(bates_res.npv > 3.0 && bates_res.npv.is_finite());
+
+        // 2. ForwardStartOption & ChooserOption & SpreadOption
+        let fwd_opt = ForwardStartOption {
+            kind: OptionKind::Call,
+            moneyness: 1.0,
+            reset_date: d6m,
+            expiry: d1,
+            day_count: DayCountConvention::Act365F,
+            spot_id: SpotId::from("EQ"),
+            discount_curve_id: CurveId::from("USD"),
+            dividend_curve_id: Some(CurveId::from("DIV")),
+            vol_surface_id: VolSurfaceId::from("EQ_VOL"),
+        };
+        assert!(AnalyticForwardStartEngine.price(&fwd_opt, &ctx).unwrap().npv > 5.0);
+
+        let chooser = ChooserOption {
+            strike: 100.0,
+            choose_date: d6m,
+            expiry: d1,
+            day_count: DayCountConvention::Act365F,
+            spot_id: SpotId::from("EQ"),
+            discount_curve_id: CurveId::from("USD"),
+            dividend_curve_id: Some(CurveId::from("DIV")),
+            vol_surface_id: VolSurfaceId::from("EQ_VOL"),
+        };
+        assert!(AnalyticChooserEngine.price(&chooser, &ctx).unwrap().npv > 12.0);
+
+        let spread = SpreadOption {
+            kind: OptionKind::Call,
+            strike: 5.0,
+            correlation: 0.5,
+            expiry: d1,
+            day_count: DayCountConvention::Act365F,
+            spot1_id: SpotId::from("EQ"),
+            spot2_id: SpotId::from("EQ2"),
+            discount_curve_id: CurveId::from("USD"),
+            vol1_surface_id: VolSurfaceId::from("EQ_VOL"),
+            vol2_surface_id: VolSurfaceId::from("EQ2_VOL"),
+        };
+        assert!(KirkSpreadEngine.price(&spread, &ctx).unwrap().npv > 5.0);
+
+        // 3. DividendAmericanOption FDM: discrete cash dividend increases American put PV
+        let div_put = DividendAmericanOption {
+            kind: OptionKind::Put,
+            strike: 100.0,
+            expiry: d1,
+            dividends: vec![DiscreteDividend {
+                time_years: 0.5,
+                amount: 3.0,
+            }],
+            day_count: DayCountConvention::Act365F,
+            spot_id: SpotId::from("EQ"),
+            discount_curve_id: CurveId::from("USD"),
+            dividend_curve_id: None,
+            vol_surface_id: VolSurfaceId::from("EQ_VOL"),
+        };
+        let mut no_div_put = div_put.clone();
+        no_div_put.dividends.clear();
+        let px_div = FdDividendAmericanEngine::default().price(&div_put, &ctx).unwrap().npv;
+        let px_nodiv = FdDividendAmericanEngine::default().price(&no_div_put, &ctx).unwrap().npv;
+        assert!(px_div > px_nodiv + 0.5, "div_put={px_div} no_div={px_nodiv}");
+
+        // 4. Inverse Crypto Suite: HestonInverseOption, InverseFuture, InversePerpetual, InverseBarrier
+        let inv_opt = InverseOption {
+            kind: OptionKind::Call,
+            strike: 100_000.0,
+            expiry: d1,
+            contract_size: 1.0,
+            quantity: 1.0,
+            day_count: DayCountConvention::Act365F,
+            spot_id: SpotId::from("BTC"),
+            forward_id: None,
+            coin_discount_curve_id: Some(CurveId::from("BTC_YIELD")),
+            vol_surface_id: VolSurfaceId::from("BTC_VOL"),
+        };
+        let inv_heston = HestonInverseOptionEngine {
+            params: HestonAnalyticParams {
+                v0: 0.36,
+                kappa: 2.0,
+                theta: 0.36,
+                sigma_v: 0.40,
+                rho: -0.3,
+            },
+        }
+        .price(&inv_opt, &ctx)
+        .unwrap();
+        assert!(inv_heston.npv > 0.15 && inv_heston.npv < 0.30);
+
+        let inv_fut = InverseFuture {
+            quantity: 100.0,
+            contract_value_usd: 100.0,
+            entry_price: 95_000.0,
+            expiry: d1,
+            day_count: DayCountConvention::Act365F,
+            spot_id: SpotId::from("BTC"),
+            usd_curve_id: CurveId::from("USD"),
+            coin_curve_id: Some(CurveId::from("BTC_YIELD")),
+        };
+        assert!(AnalyticInverseFutureEngine.price(&inv_fut, &ctx).unwrap().npv > 0.0);
+
+        let inv_perp = InversePerpetual {
+            quantity: 100.0,
+            contract_value_usd: 100.0,
+            entry_price: 95_000.0,
+            funding_rate_per_interval: 0.0001,
+            hours_to_next_funding: 4.0,
+            spot_id: SpotId::from("BTC"),
+        };
+        assert!(AnalyticInversePerpetualEngine.price(&inv_perp, &ctx).unwrap().npv > 0.0);
+
+        let inv_bar = InverseBarrierOption {
+            kind: OptionKind::Call,
+            barrier_kind: BarrierKind::UpOut,
+            strike: 100_000.0,
+            barrier: 140_000.0,
+            rebate_coin: 0.0,
+            expiry: d1,
+            day_count: DayCountConvention::Act365F,
+            spot_id: SpotId::from("BTC"),
+            forward_id: None,
+            coin_discount_curve_id: Some(CurveId::from("BTC_YIELD")),
+            vol_surface_id: VolSurfaceId::from("BTC_VOL"),
+        };
+        assert!(AnalyticInverseBarrierEngine.price(&inv_bar, &ctx).unwrap().npv > 0.0);
+
+        // 5. Rates/Inflation/CMS/SOFR Future/Convertible Bond
+        let bond = FixedRateBond::from_schedule(
+            d0,
+            d5,
+            100.0,
+            0.05,
+            Frequency::Semiannual,
+            FinancialCalendar::Usny,
+            RollConvention::ModifiedFollowing,
+            DayCountConvention::Act365F,
+            StubRule::ShortInitial,
+            "USD",
+        )
+        .unwrap();
+        let xccy = CrossCurrencySwap {
+            receive_leg: bond.cashflows.clone(),
+            pay_leg: bond.cashflows.clone(),
+            domestic_curve_id: CurveId::from("USD"),
+            foreign_curve_id: CurveId::from("EUR"),
+            fx_spot_id: SpotId::from("EURUSD"),
+            day_count: DayCountConvention::Act365F,
+        };
+        assert!(DiscountingXccySwapEngine.price(&xccy, &ctx).unwrap().npv.is_finite());
+
+        let zciis = ZeroCouponInflationSwap {
+            receive_inflation: true,
+            notional: 1_000_000.0,
+            fixed_rate: 0.025,
+            start_date: d0,
+            maturity_date: d5,
+            day_count: DayCountConvention::Act365F,
+            discount_curve_id: CurveId::from("USD"),
+            inflation_curve_id: CurveId::from("CPI"),
+        };
+        assert!(DiscountingInflationSwapEngine.price(&zciis, &ctx).unwrap().npv.abs() < 1e-6);
+
+        let cms = CmsCoupon {
+            notional: 1_000_000.0,
+            gearing: 1.0,
+            spread: 0.0,
+            fixing_date: d2,
+            payment_date: d2,
+            accrual_fraction: 0.5,
+            swap_tenor_years: 10.0,
+            swap_frequency: 2,
+            day_count: DayCountConvention::Act365F,
+            discount_curve_id: CurveId::from("USD"),
+            forward_curve_id: CurveId::from("USD"),
+            vol_surface_id: VolSurfaceId::from("SW_VOL"),
+        };
+        let cms_res = HaganCmsEngine.price(&cms, &ctx).unwrap();
+        assert!(cms_res.result("convexity_adjustment").unwrap() > 0.0);
+
+        let oif = OvernightIndexFuture {
+            start_date: d1,
+            end_date: NaiveDate::from_ymd_opt(2027, 4, 1).unwrap(),
+            day_count: DayCountConvention::Act360,
+            forward_curve_id: CurveId::from("USD"),
+        };
+        let oif_res = ConvexityOvernightFutureEngine::default().price(&oif, &ctx).unwrap();
+        assert!(oif_res.npv > 90.0 && oif_res.npv < 96.0);
+
+        let cb = ConvertibleFixedRateBond {
+            bond: bond.clone(),
+            conversion_ratio: 1.0,
+            credit_spread: 0.02,
+            callability: vec![],
+            spot_id: SpotId::from("EQ"),
+            dividend_curve_id: Some(CurveId::from("DIV")),
+            vol_surface_id: VolSurfaceId::from("EQ_VOL"),
+        };
+        let cb_res = TsiveriotisFernandesEngine::default().price(&cb, &ctx).unwrap();
+        assert!(cb_res.npv > 100.0, "Convertible bond with ATM conversion should exceed par: {}", cb_res.npv);
+
+        // 6. Credit: RiskyBondEngine & GaussianCopulaNthToDefaultEngine
+        let risky = RiskyBondEngine {
+            hazard_curve_id: HazardCurveId::from("NAME1"),
+            recovery_rate: 0.40,
+            recovery_steps_per_year: 12,
+        }
+        .price(&bond, &ctx)
+        .unwrap();
+        assert!(risky.npv < risky.result("risk_free_pv").unwrap());
+
+        let ftd = NthToDefaultBasket {
+            side: ProtectionSide::Buyer,
+            nth: 1,
+            notional: 10_000_000.0,
+            running_spread: 0.02,
+            recovery_rate: 0.40,
+            correlation: 0.30,
+            maturity_date: d5,
+            payment_frequency: 4,
+            day_count: DayCountConvention::Act365F,
+            discount_curve_id: CurveId::from("USD"),
+            hazard_curve_ids: vec![
+                HazardCurveId::from("NAME1"),
+                HazardCurveId::from("NAME2"),
+                HazardCurveId::from("NAME3"),
+            ],
+        };
+        let mut std_2nd = ftd.clone();
+        std_2nd.nth = 2;
+        let s1 = GaussianCopulaNthToDefaultEngine::default()
+            .price(&ftd, &ctx)
+            .unwrap()
+            .result("fair_spread")
+            .unwrap();
+        let s2 = GaussianCopulaNthToDefaultEngine::default()
+            .price(&std_2nd, &ctx)
+            .unwrap()
+            .result("fair_spread")
+            .unwrap();
+        assert!(s1 > s2 && s2 > 0.0, "1st-to-default spread ({s1}) must exceed 2nd ({s2})");
     }
 }

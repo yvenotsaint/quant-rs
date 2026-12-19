@@ -788,6 +788,87 @@ fn run_suite_10_quanto_and_double_barrier() -> SuiteScore {
     }
 }
 
+fn run_suite_11_bates_chooser_and_forward_start() -> SuiteScore {
+    use quant_models::bates::{bates_analytic_price, BatesParams};
+    use quant_models::exotics::{forward_start_option, simple_chooser_option};
+
+    let mut max_abs = 0.0;
+    let mut max_rel = 0.0;
+    let mut cases = 0;
+    let tol = 1e-6;
+
+    // 1. Bates (Heston + Merton Jumps) vs QuantLib BatesEngine
+    let bp = BatesParams {
+        v0: 0.04,
+        kappa: 1.5,
+        theta: 0.04,
+        sigma_v: 0.30,
+        rho: -0.60,
+        lambda: 0.50,
+        nu: -0.10,
+        delta: 0.20,
+    };
+    for (kind, ql_kind, strike) in [
+        (OptionKind::Call, QlOptionType::Call, 100.0),
+        (OptionKind::Put, QlOptionType::Put, 100.0),
+        (OptionKind::Put, QlOptionType::Put, 90.0),
+        (OptionKind::Call, QlOptionType::Call, 110.0),
+    ] {
+        let rust_px = bates_analytic_price(kind, 100.0, strike, 0.05, 0.02, 1.0, &bp).unwrap();
+        if oracle::HAS_QUANTLIB_CPP {
+            let ql_px = oracle::price_bates(
+                ql_kind, 100.0, strike, 0.05, 0.02, bp.v0, bp.kappa, bp.theta, bp.sigma_v, bp.rho,
+                bp.lambda, bp.nu, bp.delta, 365,
+            )
+            .unwrap();
+            record_err(&mut max_abs, &mut max_rel, rust_px, ql_px);
+        }
+        cases += 1;
+    }
+
+    // 2. Simple Chooser vs QuantLib AnalyticSimpleChooserEngine
+    for (strike, choose_days, mat_days) in [(100.0, 182, 365), (105.0, 90, 365)] {
+        let tc = choose_days as f64 / 365.0;
+        let tm = mat_days as f64 / 365.0;
+        let rust_px = simple_chooser_option(100.0, strike, 0.05, 0.02, 0.20, tc, tm).unwrap();
+        if oracle::HAS_QUANTLIB_CPP {
+            let ql_px =
+                oracle::price_simple_chooser(100.0, strike, 0.05, 0.02, 0.20, choose_days, mat_days)
+                    .unwrap();
+            record_err(&mut max_abs, &mut max_rel, rust_px, ql_px);
+        }
+        cases += 1;
+    }
+
+    // 3. Forward-Start Option vs QuantLib ForwardVanillaEngine
+    for (kind, ql_kind, moneyness) in [
+        (OptionKind::Call, QlOptionType::Call, 1.0),
+        (OptionKind::Put, QlOptionType::Put, 1.05),
+    ] {
+        let tr = 182.0 / 365.0;
+        let tm = 1.0;
+        let rust_px =
+            forward_start_option(kind, 100.0, moneyness, 0.05, 0.02, 0.20, tr, tm).unwrap();
+        if oracle::HAS_QUANTLIB_CPP {
+            let ql_px =
+                oracle::price_forward_start(ql_kind, 100.0, moneyness, 0.05, 0.02, 0.20, 182, 365)
+                    .unwrap();
+            record_err(&mut max_abs, &mut max_rel, rust_px, ql_px);
+        }
+        cases += 1;
+    }
+
+    SuiteScore {
+        suite: "Suite 11: Bates, Chooser & FwdStart".into(),
+        mode: if oracle::HAS_QUANTLIB_CPP { "quantlib-cpp" } else { "rust-only" }.into(),
+        cases,
+        max_abs_err: max_abs,
+        max_rel_err: max_rel,
+        tolerance: tol,
+        passed: max_abs <= tol,
+    }
+}
+
 #[test]
 fn run_all_seven_parity_suites_and_emit_scorecard() {
     let scorecard = ParityScorecard {
@@ -803,6 +884,7 @@ fn run_all_seven_parity_suites_and_emit_scorecard() {
             run_suite_8_exotics_and_bs2002(),
             run_suite_9_heston_and_capfloor(),
             run_suite_10_quanto_and_double_barrier(),
+            run_suite_11_bates_chooser_and_forward_start(),
         ],
     };
 

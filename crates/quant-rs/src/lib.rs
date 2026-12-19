@@ -71,26 +71,35 @@ pub mod prelude {
     pub use quant_credit::HazardCurve;
     pub use quant_curves::{Curve, FlatCurve, PiecewiseYieldCurve, RateHelper, ZeroCurve};
     pub use quant_engines::{
-        AnalyticAsianEngine, AnalyticBachelierEngine, AnalyticBlack76Engine,
-        AnalyticBlackScholesEngine, AnalyticDoubleBarrierEngine, AnalyticHestonEngine,
-        AnalyticInverseOptionEngine, AnalyticLookbackEngine, AnalyticQuantoEngine,
-        AnalyticVarianceSwapEngine, BachelierCapFloorEngine, BachelierSwaptionEngine,
-        BinomialTreeEngine, BinomialTreeKind, BjerksundStenslandEngine, BlackCapFloorEngine,
-        BlackCdsOptionEngine, BlackSwaptionEngine, DiscountingBondEngine, DiscountingFraEngine,
-        DiscountingSwapEngine, Fd1dCrankNicolsonEngine, FdBlackScholesBarrierEngine,
-        FdHestonVanillaEngine, GaussianLhpCdoEngine, Hw1fBermudanSwaptionEngine, IsdaCdsEngine,
-        McAmericanEngine, McGbmEngine, McLocalVolEngine, MidpointCdsEngine, PayoffDslMcEngine,
-        TreeCallableFixedRateBondEngine,
+        AnalyticAsianEngine, AnalyticBachelierEngine, AnalyticBatesEngine, AnalyticBlack76Engine,
+        AnalyticBlackScholesEngine, AnalyticChooserEngine, AnalyticDoubleBarrierEngine,
+        AnalyticForwardStartEngine, AnalyticHestonEngine, AnalyticInverseBarrierEngine,
+        AnalyticInverseFutureEngine, AnalyticInverseOptionEngine, AnalyticInversePerpetualEngine,
+        AnalyticLookbackEngine, AnalyticQuantoEngine, AnalyticVarianceSwapEngine,
+        BachelierCapFloorEngine, BachelierSwaptionEngine, BinomialTreeEngine, BinomialTreeKind,
+        BjerksundStenslandEngine, BlackCapFloorEngine, BlackCdsOptionEngine, BlackSwaptionEngine,
+        ConvexityOvernightFutureEngine, DiscountingBondEngine, DiscountingFraEngine,
+        DiscountingInflationSwapEngine, DiscountingSwapEngine, DiscountingXccySwapEngine,
+        Fd1dCrankNicolsonEngine, FdBlackScholesBarrierEngine, FdDividendAmericanEngine,
+        FdHestonVanillaEngine, GaussianCopulaNthToDefaultEngine, GaussianLhpCdoEngine,
+        HaganCmsEngine, HestonInverseOptionEngine, Hw1fBermudanSwaptionEngine, IsdaCdsEngine,
+        KirkSpreadEngine, McAmericanEngine, McGbmEngine, McLocalVolEngine, MidpointCdsEngine,
+        PayoffDslMcEngine, RiskyBondEngine, TreeCallableFixedRateBondEngine,
+        TsiveriotisFernandesEngine,
     };
     pub use quant_instruments::{
         AmericanOption, AsianAveragingKind, AsianOption, BarrierKind, BarrierOption,
         BermudanSwaption, CallabilityEntry, CallableFixedRateBond, CapFloor, CapFloorKind,
-        CashFlow, CdsOption, CreditDefaultSwap, DigitalOption, DoubleBarrierOption, EngineError,
-        EuropeanOption, FixedRateBond, FloatingRateBond, ForwardRateAgreement, IndexSpec,
-        Instrument, InverseOption, Leg, LookbackOption, LookbackStrikeKind, MarketDep, OisSwap,
-        PricingEngine, PricingResult, ProtectionSide, QuantoVanillaOption, StructuredNote,
-        SwapSide, Swaption, SyntheticCdo, VanillaSwap, VarianceSwap, ZeroCouponBond,
+        CashFlow, CdsOption, ChooserOption, CmsCoupon, ConvertibleFixedRateBond,
+        CreditDefaultSwap, CrossCurrencySwap, DigitalOption, DividendAmericanOption,
+        DoubleBarrierOption, EngineError, EuropeanOption, FixedRateBond, FloatingRateBond,
+        ForwardRateAgreement, ForwardStartOption, IndexSpec, Instrument, InverseBarrierOption,
+        InverseFuture, InverseOption, InversePerpetual, Leg, LookbackOption, LookbackStrikeKind,
+        MarketDep, NthToDefaultBasket, OisSwap, OvernightIndexFuture, PricingEngine, PricingResult,
+        ProtectionSide, QuantoVanillaOption, SpreadOption, StructuredNote, SwapSide, Swaption,
+        SyntheticCdo, VanillaSwap, VarianceSwap, ZeroCouponBond, ZeroCouponInflationSwap,
     };
+    pub use quant_models::bates::{bates_analytic_price, BatesParams};
     pub use quant_models::double_barrier::DoubleBarrierKind;
     pub use quant_models::quanto::{quanto_black_scholes, QuantoGreeks};
     pub use quant_market::{

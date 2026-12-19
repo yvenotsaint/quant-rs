@@ -705,4 +705,61 @@ double ql_price_double_barrier(
     return opt.NPV();
 }
 
+double ql_price_bates(
+    int option_type, double spot, double strike, double r, double q,
+    double v0, double kappa, double theta, double sigma_v, double rho,
+    double lambda, double nu, double delta, int t_days)
+{
+    QuantLib::Date today(1, QuantLib::January, 2026);
+    QuantLib::Settings::instance().evaluationDate() = today;
+    auto dc = QuantLib::Actual365Fixed();
+    auto r_ts = QuantLib::Handle<QuantLib::YieldTermStructure>(
+        QuantLib::ext::make_shared<QuantLib::FlatForward>(today, r, dc, QuantLib::Continuous));
+    auto q_ts = QuantLib::Handle<QuantLib::YieldTermStructure>(
+        QuantLib::ext::make_shared<QuantLib::FlatForward>(today, q, dc, QuantLib::Continuous));
+    auto spot_h = QuantLib::Handle<QuantLib::Quote>(
+        QuantLib::ext::make_shared<QuantLib::SimpleQuote>(spot));
+
+    auto process = QuantLib::ext::make_shared<QuantLib::BatesProcess>(
+        r_ts, q_ts, spot_h, v0, kappa, theta, sigma_v, rho, lambda, nu, delta);
+    auto model = QuantLib::ext::make_shared<QuantLib::BatesModel>(process);
+    auto engine = QuantLib::ext::make_shared<QuantLib::BatesEngine>(model);
+
+    QuantLib::Option::Type type = (option_type == 0) ? QuantLib::Option::Call : QuantLib::Option::Put;
+    auto payoff = QuantLib::ext::make_shared<QuantLib::PlainVanillaPayoff>(type, strike);
+    auto exercise = QuantLib::ext::make_shared<QuantLib::EuropeanExercise>(today + t_days);
+    QuantLib::VanillaOption opt(payoff, exercise);
+    opt.setPricingEngine(engine);
+    return opt.NPV();
+}
+
+double ql_price_simple_chooser(
+    double spot, double strike, double r, double q, double sigma,
+    int choose_days, int mat_days)
+{
+    QuantLib::Date today(1, QuantLib::January, 2026);
+    auto process = make_bsm_process(today, spot, r, q, sigma);
+    auto exercise = QuantLib::ext::make_shared<QuantLib::EuropeanExercise>(today + mat_days);
+    QuantLib::SimpleChooserOption opt(today + choose_days, strike, exercise);
+    opt.setPricingEngine(
+        QuantLib::ext::make_shared<QuantLib::AnalyticSimpleChooserEngine>(process));
+    return opt.NPV();
+}
+
+double ql_price_forward_start(
+    int option_type, double spot, double moneyness, double r, double q, double sigma,
+    int reset_days, int mat_days)
+{
+    QuantLib::Date today(1, QuantLib::January, 2026);
+    auto process = make_bsm_process(today, spot, r, q, sigma);
+    QuantLib::Option::Type type = (option_type == 0) ? QuantLib::Option::Call : QuantLib::Option::Put;
+    auto payoff = QuantLib::ext::make_shared<QuantLib::PlainVanillaPayoff>(type, 0.0);
+    auto exercise = QuantLib::ext::make_shared<QuantLib::EuropeanExercise>(today + mat_days);
+    QuantLib::ForwardVanillaOption opt(moneyness, today + reset_days, payoff, exercise);
+    opt.setPricingEngine(
+        QuantLib::ext::make_shared<QuantLib::ForwardVanillaEngine<QuantLib::AnalyticEuropeanEngine>>(
+            process));
+    return opt.NPV();
+}
+
 }  // namespace ql_sys

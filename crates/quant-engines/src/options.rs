@@ -1,9 +1,11 @@
 //! Option pricing engines wrapping `quant-models`, `quant-pde`, and `quant-mc`.
 
 use quant_instruments::{
-    AmericanOption, AsianAveragingKind, AsianOption, BarrierKind, BarrierOption, DigitalOption,
-    DoubleBarrierOption, EngineError, EuropeanOption, Instrument, InverseOption, LookbackOption,
-    LookbackStrikeKind, PricingEngine, PricingResult, QuantoVanillaOption, VarianceSwap,
+    AmericanOption, AsianAveragingKind, AsianOption, BarrierKind, BarrierOption, ChooserOption,
+    DigitalOption, DividendAmericanOption, DoubleBarrierOption, EngineError, EuropeanOption,
+    ForwardStartOption, Instrument, InverseBarrierOption, InverseFuture, InverseOption,
+    InversePerpetual, LookbackOption, LookbackStrikeKind, PricingEngine, PricingResult,
+    QuantoVanillaOption, SpreadOption, VarianceSwap,
 };
 use quant_market::MarketContext;
 use quant_mc::{gbm_terminal_antithetic, GbmParams};
@@ -1244,5 +1246,477 @@ impl PricingEngine<AmericanOption> for McAmericanEngine {
         let std_err = (var / n_paths as f64).sqrt();
         let npv = mean.max(intrinsic(spot));
         Ok(PricingResult::from_npv(npv).with_result("std_error", std_err))
+    }
+}
+
+
+// ── Wave 7 Option & Crypto Inverse Engines ───────────────────────────────────
+
+/// Semi-analytic Bates (1996) stochastic-volatility + Merton jump engine for [`EuropeanOption`].
+#[derive(Debug, Clone, Copy)]
+pub struct AnalyticBatesEngine {
+    pub params: quant_models::bates::BatesParams,
+}
+
+impl PricingEngine<EuropeanOption> for AnalyticBatesEngine {
+    fn price(
+        &self,
+        opt: &EuropeanOption,
+        ctx: &MarketContext,
+    ) -> Result<PricingResult, EngineError> {
+        if opt.is_expired(ctx.valuation_date()) {
+            return Ok(PricingResult::from_npv(0.0));
+        }
+        let t = opt.day_count.year_fraction(ctx.valuation_date(), opt.expiry);
+        let spot = ctx.spot(&opt.spot_id)?;
+        let r = ctx.curve(&opt.discount_curve_id)?.zero_rate(t);
+        let q = match &opt.dividend_curve_id {
+            Some(id) => ctx.curve(id)?.zero_rate(t),
+            None => 0.0,
+        };
+        let npv = quant_models::bates::bates_analytic_price(
+            opt.kind,
+            spot,
+            opt.strike,
+            r,
+            q,
+            t,
+            &self.params,
+        )?;
+        Ok(PricingResult::from_npv(npv))
+    }
+}
+
+/// Closed-form Rubinstein (1991) / QuantLib `ForwardVanillaEngine` for [`ForwardStartOption`].
+#[derive(Debug, Clone, Copy, Default)]
+pub struct AnalyticForwardStartEngine;
+
+impl PricingEngine<ForwardStartOption> for AnalyticForwardStartEngine {
+    fn price(
+        &self,
+        opt: &ForwardStartOption,
+        ctx: &MarketContext,
+    ) -> Result<PricingResult, EngineError> {
+        let val_date = ctx.valuation_date();
+        if opt.is_expired(val_date) {
+            return Ok(PricingResult::from_npv(0.0));
+        }
+        let t_reset = opt.day_count.year_fraction(val_date, opt.reset_date).max(0.0);
+        let t_mat = opt.day_count.year_fraction(val_date, opt.expiry);
+        let spot = ctx.spot(&opt.spot_id)?;
+        let r = ctx.curve(&opt.discount_curve_id)?.zero_rate(t_mat);
+        let q = match &opt.dividend_curve_id {
+            Some(id) => ctx.curve(id)?.zero_rate(t_mat),
+            None => 0.0,
+        };
+        let sigma = ctx
+            .vol_surface(&opt.vol_surface_id)?
+            .implied_vol(opt.moneyness * spot, (t_mat - t_reset).max(1e-6));
+        let npv = quant_models::exotics::forward_start_option(
+            opt.kind,
+            spot,
+            opt.moneyness,
+            r,
+            q,
+            sigma,
+            t_reset,
+            t_mat,
+        )?;
+        Ok(PricingResult::from_npv(npv))
+    }
+}
+
+/// Closed-form Rubinstein (1991) / QuantLib `AnalyticSimpleChooserEngine` for [`ChooserOption`].
+#[derive(Debug, Clone, Copy, Default)]
+pub struct AnalyticChooserEngine;
+
+impl PricingEngine<ChooserOption> for AnalyticChooserEngine {
+    fn price(
+        &self,
+        opt: &ChooserOption,
+        ctx: &MarketContext,
+    ) -> Result<PricingResult, EngineError> {
+        let val_date = ctx.valuation_date();
+        if opt.is_expired(val_date) {
+            return Ok(PricingResult::from_npv(0.0));
+        }
+        let t_choose = opt.day_count.year_fraction(val_date, opt.choose_date).max(0.0);
+        let t_mat = opt.day_count.year_fraction(val_date, opt.expiry);
+        let spot = ctx.spot(&opt.spot_id)?;
+        let r = ctx.curve(&opt.discount_curve_id)?.zero_rate(t_mat);
+        let q = match &opt.dividend_curve_id {
+            Some(id) => ctx.curve(id)?.zero_rate(t_mat),
+            None => 0.0,
+        };
+        let sigma = ctx.vol_surface(&opt.vol_surface_id)?.implied_vol(opt.strike, t_mat);
+        let npv = quant_models::exotics::simple_chooser_option(
+            spot,
+            opt.strike,
+            r,
+            q,
+            sigma,
+            t_choose,
+            t_mat,
+        )?;
+        Ok(PricingResult::from_npv(npv))
+    }
+}
+
+/// Kirk (1995) analytical approximation engine for [`SpreadOption`].
+#[derive(Debug, Clone, Copy, Default)]
+pub struct KirkSpreadEngine;
+
+impl PricingEngine<SpreadOption> for KirkSpreadEngine {
+    fn price(
+        &self,
+        opt: &SpreadOption,
+        ctx: &MarketContext,
+    ) -> Result<PricingResult, EngineError> {
+        if opt.is_expired(ctx.valuation_date()) {
+            return Ok(PricingResult::from_npv(0.0));
+        }
+        let t = opt.day_count.year_fraction(ctx.valuation_date(), opt.expiry);
+        let s1 = ctx.spot(&opt.spot1_id)?;
+        let s2 = ctx.spot(&opt.spot2_id)?;
+        let r = ctx.curve(&opt.discount_curve_id)?.zero_rate(t);
+        let f1 = s1 * (r * t).exp();
+        let f2 = s2 * (r * t).exp();
+        let sigma1 = ctx.vol_surface(&opt.vol1_surface_id)?.implied_vol(s1, t);
+        let sigma2 = ctx.vol_surface(&opt.vol2_surface_id)?.implied_vol(s2, t);
+        let npv = quant_models::exotics::kirk_spread_option(
+            opt.kind,
+            f1,
+            f2,
+            opt.strike,
+            r,
+            sigma1,
+            sigma2,
+            opt.correlation,
+            t,
+        )?;
+        Ok(PricingResult::from_npv(npv))
+    }
+}
+
+/// 1D Crank-Nicolson + PSOR finite-difference engine for [`DividendAmericanOption`]
+/// with exact cash-dividend jump condition `V(S, t^-) = V(max(S - D, 0), t^+)` at each ex-date.
+#[derive(Debug, Clone, Copy)]
+pub struct FdDividendAmericanEngine {
+    pub n_price: usize,
+    pub n_time: usize,
+    pub s_max_mult: f64,
+}
+
+impl Default for FdDividendAmericanEngine {
+    fn default() -> Self {
+        Self {
+            n_price: 250,
+            n_time: 200,
+            s_max_mult: 4.0,
+        }
+    }
+}
+
+impl PricingEngine<DividendAmericanOption> for FdDividendAmericanEngine {
+    fn price(
+        &self,
+        opt: &DividendAmericanOption,
+        ctx: &MarketContext,
+    ) -> Result<PricingResult, EngineError> {
+        if opt.is_expired(ctx.valuation_date()) {
+            return Ok(PricingResult::from_npv(0.0));
+        }
+        let (spot, r, q, sigma, t) = extract_option_inputs(
+            &opt.spot_id,
+            &opt.discount_curve_id,
+            &opt.dividend_curve_id,
+            &opt.vol_surface_id,
+            opt.strike,
+            opt.expiry,
+            opt.day_count,
+            ctx,
+        )?;
+        let intrinsic = |s: f64| match opt.kind {
+            OptionKind::Call => (s - opt.strike).max(0.0),
+            OptionKind::Put => (opt.strike - s).max(0.0),
+        };
+        if t <= 0.0 || sigma <= 0.0 {
+            return Ok(PricingResult::from_npv(intrinsic(spot)));
+        }
+
+        let m = self.n_price.max(20);
+        let n = self.n_time.max(20);
+        let s_max = spot.max(opt.strike) * self.s_max_mult.max(2.5);
+        let ds = s_max / m as f64;
+        let dt = t / n as f64;
+
+        // Map in-window discrete cash dividends to nearest time step `1..n`
+        let mut step_divs = vec![0.0_f64; n + 1];
+        for div in &opt.dividends {
+            if div.time_years > 0.0 && div.time_years < t && div.amount > 0.0 {
+                let idx = ((div.time_years / dt).round() as usize).clamp(1, n - 1);
+                step_divs[idx] += div.amount;
+            }
+        }
+
+        let mut v: Vec<f64> = (0..=m).map(|j| intrinsic(j as f64 * ds)).collect();
+        let payoff: Vec<f64> = v.clone();
+
+        // Implicit Euler + PSOR per step (unconditionally stable, exact early-exercise & div jumps)
+        let sigma2 = sigma * sigma;
+        let b = r - q;
+        let omega = 1.3;
+        for step in (0..n).rev() {
+            // Apply cash-dividend jump condition V(S, t^-) = V(max(S - D, 0), t^+)
+            let div_amt = step_divs[step + 1];
+            if div_amt > 0.0 {
+                let mut v_jumped = vec![0.0; m + 1];
+                for j in 0..=m {
+                    let s_after = (j as f64 * ds - div_amt).max(0.0);
+                    let pos = s_after / ds;
+                    let lo = (pos.floor() as usize).min(m - 1);
+                    let w = (pos - lo as f64).clamp(0.0, 1.0);
+                    v_jumped[j] = (1.0 - w) * v[lo] + w * v[lo + 1];
+                }
+                v = v_jumped;
+            }
+
+            let rhs = v.clone();
+            // Boundary values at S = 0 and S = S_max
+            v[0] = match opt.kind {
+                OptionKind::Call => 0.0,
+                OptionKind::Put => opt.strike,
+            };
+            v[m] = match opt.kind {
+                OptionKind::Call => (s_max - opt.strike).max(0.0),
+                OptionKind::Put => 0.0,
+            };
+
+            for _ in 0..80 {
+                let mut max_diff = 0.0_f64;
+                for j in 1..m {
+                    let jf = j as f64;
+                    let a_j = -0.5 * dt * (sigma2 * jf * jf - b * jf);
+                    let c_j = -0.5 * dt * (sigma2 * jf * jf + b * jf);
+                    let b_j = 1.0 + dt * (sigma2 * jf * jf + r);
+                    let gs = (rhs[j] - a_j * v[j - 1] - c_j * v[j + 1]) / b_j;
+                    let updated = ((1.0 - omega) * v[j] + omega * gs).max(payoff[j]);
+                    max_diff = max_diff.max((updated - v[j]).abs());
+                    v[j] = updated;
+                }
+                if max_diff < 1e-9 {
+                    break;
+                }
+            }
+        }
+
+        let pos = (spot / ds).clamp(0.0, (m - 1) as f64);
+        let lo = (pos.floor() as usize).min(m - 1);
+        let w = pos - lo as f64;
+        let npv = (1.0 - w) * v[lo] + w * v[lo + 1];
+        Ok(PricingResult::from_npv(npv))
+    }
+}
+
+/// Heston stochastic-volatility engine for coin-margined [`InverseOption`].
+///
+/// Prices `v_coin = exp(-r_coin * T) * Heston(F, K, r=0, q=0, T) / F` scaled by
+/// `quantity * contract_size`, with central-difference coin delta and gamma.
+#[derive(Debug, Clone, Copy)]
+pub struct HestonInverseOptionEngine {
+    pub params: quant_models::heston_analytic::HestonAnalyticParams,
+}
+
+impl PricingEngine<InverseOption> for HestonInverseOptionEngine {
+    fn price(
+        &self,
+        opt: &InverseOption,
+        ctx: &MarketContext,
+    ) -> Result<PricingResult, EngineError> {
+        if opt.is_expired(ctx.valuation_date()) {
+            return Ok(PricingResult::from_npv(0.0));
+        }
+        let t = opt.day_count.year_fraction(ctx.valuation_date(), opt.expiry);
+        let spot = ctx.spot(&opt.spot_id)?;
+        let fwd = match &opt.forward_id {
+            Some(fid) => ctx.spot(fid)?,
+            None => spot,
+        };
+        let r_coin = match &opt.coin_discount_curve_id {
+            Some(cid) => ctx.curve(cid)?.zero_rate(t),
+            None => 0.0,
+        };
+        let df_coin = (-r_coin * t).exp();
+        let scale = opt.quantity * opt.contract_size;
+
+        let eval_coin = |f: f64| -> Result<f64, EngineError> {
+            let usd_px = quant_models::heston_analytic::heston_analytic_price(
+                opt.kind,
+                f,
+                opt.strike,
+                0.0,
+                0.0,
+                t,
+                self.params,
+            )?;
+            Ok(scale * df_coin * usd_px / f)
+        };
+
+        let price_coin = eval_coin(fwd)?;
+        let price_usd = spot * price_coin;
+        let df_bump = (fwd * 1e-4).max(1e-4);
+        let p_up = eval_coin(fwd + df_bump)?;
+        let p_dn = eval_coin((fwd - df_bump).max(1e-6))?;
+        let delta_coin = (p_up - p_dn) / (2.0 * df_bump);
+        let gamma_coin = (p_up - 2.0 * price_coin + p_dn) / (df_bump * df_bump);
+
+        let greeks = quant_models::Greeks {
+            price: price_coin,
+            delta: delta_coin,
+            gamma: gamma_coin,
+            vega: 0.0,
+            theta: 0.0,
+            rho: -t * price_coin,
+            epsilon_q: 0.0,
+            epsilon_discrete: 0.0,
+        };
+        Ok(PricingResult::from_greeks(greeks)
+            .with_result("price_coin", price_coin)
+            .with_result("price_usd", price_usd)
+            .with_result("delta_adj", fwd * delta_coin))
+    }
+}
+
+/// Analytic engine for coin-margined dated [`InverseFuture`].
+#[derive(Debug, Clone, Copy, Default)]
+pub struct AnalyticInverseFutureEngine;
+
+impl PricingEngine<InverseFuture> for AnalyticInverseFutureEngine {
+    fn price(
+        &self,
+        fut: &InverseFuture,
+        ctx: &MarketContext,
+    ) -> Result<PricingResult, EngineError> {
+        let t = fut.day_count.year_fraction(ctx.valuation_date(), fut.expiry).max(0.0);
+        let spot = ctx.spot(&fut.spot_id)?;
+        let r_usd = ctx.curve(&fut.usd_curve_id)?.zero_rate(t);
+        let r_coin = match &fut.coin_curve_id {
+            Some(cid) => ctx.curve(cid)?.zero_rate(t),
+            None => 0.0,
+        };
+        let fwd = spot * ((r_usd - r_coin) * t).exp();
+        let res = quant_models::futures::inverse_future_valuation(
+            fut.quantity,
+            fut.contract_value_usd,
+            fut.entry_price,
+            fwd,
+            spot,
+        )?;
+        let greeks = quant_models::Greeks {
+            price: res.pnl_coin,
+            delta: res.delta_coin,
+            gamma: res.gamma_coin,
+            vega: 0.0,
+            theta: 0.0,
+            rho: 0.0,
+            epsilon_q: 0.0,
+            epsilon_discrete: 0.0,
+        };
+        Ok(PricingResult::from_greeks(greeks)
+            .with_result("fair_forward", fwd)
+            .with_result("pnl_coin", res.pnl_coin)
+            .with_result("pnl_usd", res.pnl_usd)
+            .with_result("delta_base", res.delta_base)
+            .with_result("delta_usd", res.delta_usd))
+    }
+}
+
+/// Analytic engine for coin-margined [`InversePerpetual`].
+#[derive(Debug, Clone, Copy, Default)]
+pub struct AnalyticInversePerpetualEngine;
+
+impl PricingEngine<InversePerpetual> for AnalyticInversePerpetualEngine {
+    fn price(
+        &self,
+        perp: &InversePerpetual,
+        ctx: &MarketContext,
+    ) -> Result<PricingResult, EngineError> {
+        let spot = ctx.spot(&perp.spot_id)?;
+        let accrued_funding = -perp.quantity * perp.contract_value_usd / spot
+            * perp.funding_rate_per_interval
+            * (1.0 - (perp.hours_to_next_funding / 8.0).clamp(0.0, 1.0));
+        let input = quant_models::perp::CryptoPerpInput {
+            kind: quant_models::perp::PerpContractKind::Inverse,
+            quantity: perp.quantity,
+            contract_size: perp.contract_value_usd,
+            mark_price: spot,
+            index_price: spot,
+            entry_price: perp.entry_price,
+            funding_accrued: accrued_funding,
+            collateral_balance: 0.0,
+        };
+        let res = quant_models::perp::crypto_perp_price_and_greeks(&input)?;
+        let greeks = quant_models::Greeks {
+            price: res.pnl_settlement,
+            delta: res.delta_coin,
+            gamma: res.gamma_coin,
+            vega: 0.0,
+            theta: 0.0,
+            rho: 0.0,
+            epsilon_q: 0.0,
+            epsilon_discrete: 0.0,
+        };
+        Ok(PricingResult::from_greeks(greeks)
+            .with_result("pnl_coin", res.pnl_settlement)
+            .with_result("pnl_usd", res.pnl_usd)
+            .with_result("delta_base", res.delta_base)
+            .with_result("equity_delta_usd", res.equity_delta_usd))
+    }
+}
+
+/// Exact change-of-numeraire closed-form engine for [`InverseBarrierOption`].
+#[derive(Debug, Clone, Copy, Default)]
+pub struct AnalyticInverseBarrierEngine;
+
+impl PricingEngine<InverseBarrierOption> for AnalyticInverseBarrierEngine {
+    fn price(
+        &self,
+        opt: &InverseBarrierOption,
+        ctx: &MarketContext,
+    ) -> Result<PricingResult, EngineError> {
+        if opt.is_expired(ctx.valuation_date()) {
+            return Ok(PricingResult::from_npv(0.0));
+        }
+        let t = opt.day_count.year_fraction(ctx.valuation_date(), opt.expiry);
+        let spot = ctx.spot(&opt.spot_id)?;
+        let fwd = match &opt.forward_id {
+            Some(fid) => ctx.spot(fid)?,
+            None => spot,
+        };
+        let r_coin = match &opt.coin_discount_curve_id {
+            Some(cid) => ctx.curve(cid)?.zero_rate(t),
+            None => 0.0,
+        };
+        let sigma = ctx.vol_surface(&opt.vol_surface_id)?.implied_vol(opt.strike, t);
+        let bkind = match opt.barrier_kind {
+            BarrierKind::DownIn => barrier_full::BarrierType::DownIn,
+            BarrierKind::DownOut => barrier_full::BarrierType::DownOut,
+            BarrierKind::UpIn => barrier_full::BarrierType::UpIn,
+            BarrierKind::UpOut => barrier_full::BarrierType::UpOut,
+        };
+        let price_coin = quant_models::inverse_exotics::inverse_barrier_option(
+            opt.kind,
+            bkind,
+            fwd,
+            opt.strike,
+            opt.barrier,
+            opt.rebate_coin,
+            r_coin,
+            sigma,
+            t,
+        )?;
+        Ok(PricingResult::from_npv(price_coin)
+            .with_result("price_coin", price_coin)
+            .with_result("price_usd", spot * price_coin))
     }
 }

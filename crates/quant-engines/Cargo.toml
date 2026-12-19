@@ -10,6 +10,7 @@ path = "src/lib.rs"
 
 [dependencies]
 pe-conventions    = { workspace = true }
+quant-math        = { workspace = true }
 quant-curves      = { workspace = true }
 quant-surfaces    = { workspace = true }
 quant-market      = { workspace = true }

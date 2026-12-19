@@ -765,6 +765,7 @@ dependencies = [
  "quant-curves",
  "quant-instruments",
  "quant-market",
+ "quant-math",
  "quant-mc",
  "quant-models",
  "quant-pde",
