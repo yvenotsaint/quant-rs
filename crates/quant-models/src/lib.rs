@@ -720,28 +720,171 @@ pub fn solve_ytm_flat(flows: &[BondCashflow], dirty_price: f64) -> Result<f64, M
 
 /// Solve for the flat quoted annual yield under `compounding` that reprices the
 /// bond to `dirty_price`.
+///
+/// For `Continuous` and all periodic compounding modes (`Annual`, `Semiannual`,
+/// `Quarterly`, `Monthly`, `Weekly`, `Daily365`, `Daily360`), solves in continuous
+/// yield space `r` (`PV(r) = sum(cf * exp(-r * t))`, which has no singularity at
+/// `y = -m` and handles ultra-short or distressed bonds cleanly), then converts
+/// `y = m * (exp(r / m) - 1)`. For `Simple`, uses a domain-guarded Newton + wide
+/// bracketed bisection solver.
 pub fn solve_ytm_compounded(
     flows: &[BondCashflow],
     dirty_price: f64,
     compounding: YieldCompounding,
 ) -> Result<f64, ModelError> {
-    if dirty_price <= 0.0 || flows.is_empty() {
+    if !dirty_price.is_finite() || dirty_price <= 0.0 || flows.is_empty() {
         return Err(ModelError::BadInput);
     }
-    let mut y = 0.05_f64; // initial guess 5%
+
+    if matches!(compounding, YieldCompounding::Continuous)
+        || compounding.periods_per_year().is_some()
+    {
+        let r = solve_ytm_continuous_robust(flows, dirty_price)?;
+        return match compounding {
+            YieldCompounding::Continuous => Ok(r),
+            _ => {
+                let m = compounding.periods_per_year().unwrap_or(1.0);
+                let ratio = (r / m).clamp(-35.0, 25.0);
+                let y = m * (ratio.exp() - 1.0);
+                if y.is_finite() {
+                    Ok(y)
+                } else {
+                    Err(ModelError::BadInput)
+                }
+            }
+        };
+    }
+
+    // YieldCompounding::Simple: PV(y) = sum(cf / (1 + y * t))
+    let t_max = flows
+        .iter()
+        .map(|cf| cf.time_years)
+        .fold(0.0_f64, f64::max)
+        .max(1e-9);
+    let y_min = -1.0 / t_max + 1e-9;
+
+    let mut y = 0.05_f64.max(y_min + 1e-4);
     for _ in 0..100 {
-        let r = bond_pv_flat_yield_compounded(flows, y, 0.0, compounding)?;
-        let diff = r.dirty_price - dirty_price;
-        if diff.abs() < 1e-10 {
-            return Ok(y);
+        if let Ok(r) = bond_pv_flat_yield_compounded(flows, y, 0.0, compounding) {
+            let diff = r.dirty_price - dirty_price;
+            if diff.abs() < 1e-10 {
+                return Ok(y);
+            }
+            let dp_dy = -r.modified_duration * r.dirty_price;
+            if !dp_dy.is_finite() || dp_dy.abs() < 1e-15 {
+                break;
+            }
+            let step = (diff / dp_dy).clamp(-0.5, 0.5);
+            let next = y - step;
+            y = if next <= y_min {
+                0.5 * (y + y_min)
+            } else {
+                next.min(1e9)
+            };
+        } else {
+            break;
         }
-        let dp_dy = -r.modified_duration * r.dirty_price;
-        if dp_dy.abs() < 1e-15 {
+    }
+
+    let mut lo = y_min;
+    let pv_lo = bond_pv_flat_yield_compounded(flows, lo, 0.0, compounding)?.dirty_price;
+    if (pv_lo - dirty_price).abs() < 1e-10 {
+        return Ok(lo);
+    }
+    if pv_lo < dirty_price {
+        return Err(ModelError::BadInput);
+    }
+
+    let mut hi = 1.0_f64.max(lo + 0.5);
+    loop {
+        let pv_hi = bond_pv_flat_yield_compounded(flows, hi, 0.0, compounding)?.dirty_price;
+        if (pv_hi - dirty_price).abs() < 1e-10 {
+            return Ok(hi);
+        }
+        if pv_hi < dirty_price {
+            break;
+        }
+        hi *= 2.0;
+        if hi > 1e12 {
             return Err(ModelError::BadInput);
         }
-        y -= diff / dp_dy;
     }
-    Err(ModelError::BadInput)
+
+    for _ in 0..140 {
+        let mid = 0.5 * (lo + hi);
+        let pv_mid = bond_pv_flat_yield_compounded(flows, mid, 0.0, compounding)?.dirty_price;
+        let diff = pv_mid - dirty_price;
+        if diff.abs() < 1e-10 || (hi - lo) < 1e-12 {
+            return Ok(mid);
+        }
+        if diff > 0.0 {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    Ok(0.5 * (lo + hi))
+}
+
+fn solve_ytm_continuous_robust(
+    flows: &[BondCashflow],
+    dirty_price: f64,
+) -> Result<f64, ModelError> {
+    let eval = |r: f64| -> (f64, f64) {
+        let mut pv = 0.0_f64;
+        let mut dpv = 0.0_f64;
+        for cf in flows {
+            let x = (-r * cf.time_years).clamp(-700.0, 700.0);
+            let term = cf.amount * x.exp();
+            pv += term;
+            dpv -= cf.time_years * term;
+        }
+        (pv, dpv)
+    };
+
+    let mut r = 0.05_f64;
+    for _ in 0..80 {
+        let (pv, dpv) = eval(r);
+        let diff = pv - dirty_price;
+        if diff.abs() < 1e-10 * dirty_price.max(1.0) {
+            return Ok(r);
+        }
+        if !dpv.is_finite() || dpv.abs() < 1e-18 {
+            break;
+        }
+        let step = (diff / dpv).clamp(-5.0, 5.0);
+        r = (r - step).clamp(-500.0, 500.0);
+    }
+
+    let mut lo = -1.0_f64;
+    while eval(lo).0 < dirty_price {
+        lo *= 2.0;
+        if lo < -10_000.0 {
+            return Err(ModelError::BadInput);
+        }
+    }
+    let mut hi = 1.0_f64;
+    while eval(hi).0 > dirty_price {
+        hi *= 2.0;
+        if hi > 10_000.0 {
+            return Err(ModelError::BadInput);
+        }
+    }
+
+    for _ in 0..140 {
+        let mid = 0.5 * (lo + hi);
+        let pv_mid = eval(mid).0;
+        let diff = pv_mid - dirty_price;
+        if diff.abs() < 1e-10 * dirty_price.max(1.0) || (hi - lo) < 1e-12 {
+            return Ok(mid);
+        }
+        if diff > 0.0 {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    Ok(0.5 * (lo + hi))
 }
 
 /// Day-count conventions for accrued interest.

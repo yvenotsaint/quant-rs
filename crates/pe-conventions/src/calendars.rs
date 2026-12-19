@@ -24,6 +24,8 @@ pub enum FinancialCalendar {
     Target2,
     /// China Interbank / CFETS Beijing (CNBE) settlement calendar (for MOEX CNY/RUB).
     Cnbe,
+    /// Switzerland / Zurich SIX (CHZU) settlement calendar (for CHF bonds).
+    Chzu,
     /// Weekends-only calendar (Saturday/Sunday non-business).
     #[default]
     WeekendsOnly,
@@ -46,6 +48,7 @@ impl FinancialCalendar {
             "GBLO" | "LSE" | "LON" | "UK" | "GBP" => Ok(Self::Gblo),
             "TARGET2" | "TARGET" | "EUTA" | "EUR" => Ok(Self::Target2),
             "CNBE" | "CFETS" | "CN" | "CNY" | "CNH" => Ok(Self::Cnbe),
+            "CHZU" | "SIX" | "CHF" | "CH" | "ZURICH" => Ok(Self::Chzu),
             "WEEKENDS" | "WEEKENDSONLY" | "NONE" | "CALENDAR" => Ok(Self::WeekendsOnly),
             "CRYPTO" | "24X7" | "247" => Ok(Self::Crypto),
             _ => Err(ConventionError::UnsupportedCalendar(code.trim().to_string())),
@@ -60,6 +63,7 @@ impl FinancialCalendar {
             Self::Gblo => "GBLO",
             Self::Target2 => "TARGET2",
             Self::Cnbe => "CNBE",
+            Self::Chzu => "CHZU",
             Self::WeekendsOnly => "WEEKENDS",
             Self::Crypto => "CRYPTO",
         }
@@ -137,6 +141,7 @@ impl HolidayCalendar for FinancialCalendar {
             Self::Gblo => is_gblo_holiday(date),
             Self::Target2 => is_target2_holiday(date),
             Self::Cnbe => is_cnbe_holiday(date),
+            Self::Chzu => is_chzu_holiday(date),
             Self::WeekendsOnly | Self::Crypto => false,
         }
     }
@@ -510,6 +515,22 @@ mod moex_fx_calendar_tests {
         let open_day = NaiveDate::from_ymd_opt(2026, 12, 10).unwrap();
         assert!(joint.is_business_day(open_day));
     }
+}
+
+fn is_chzu_holiday(date: NaiveDate) -> bool {
+    let y = date.year();
+    let easter = easter_sunday(y);
+    let good_friday = easter - Duration::days(2);
+    let easter_monday = easter + Duration::days(1);
+    let ascension = easter + Duration::days(39);
+    let whit_monday = easter + Duration::days(50);
+    matches!(
+        (date.month(), date.day()),
+        (1, 1) | (1, 2) | (5, 1) | (8, 1) | (12, 25) | (12, 26)
+    ) || date == good_friday
+        || date == easter_monday
+        || date == ascension
+        || date == whit_monday
 }
 
 #[cfg(test)]
