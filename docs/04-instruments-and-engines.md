@@ -22,14 +22,27 @@ pub trait PricingEngine<I: Instrument> {
 
 | Instrument (`quant-instruments`) | Available Engines (`quant-engines`) |
 |---|---|
-| `EuropeanOption` | `AnalyticBlackScholesEngine`, `AnalyticBachelierEngine`, `AnalyticBlack76Engine`, `BinomialTreeEngine` (CRR / JR / Tian), `Fd1dCrankNicolsonEngine`, `McGbmEngine` |
+| `EuropeanOption` | `AnalyticBlackScholesEngine`, `AnalyticBachelierEngine`, `AnalyticBlack76Engine`, `AnalyticHestonEngine`, `AnalyticBatesEngine`, `BinomialTreeEngine` (CRR / JR / Tian), `Fd1dCrankNicolsonEngine`, `Fd2dHestonAdiEngine`, `McGbmEngine`, `McLocalVolEngine` |
 | `AmericanOption` | `BjerksundStenslandEngine` (2002), `BinomialTreeEngine` (CRR / JR / Tian), `Fd1dCrankNicolsonEngine` (PSOR) |
 | `BarrierOption` | `AnalyticBarrierEngine`, `Fd1dCrankNicolsonEngine`, `McGbmEngine` |
+| `DoubleBarrierOption` | `AnalyticDoubleBarrierEngine` (Ikeda-Kunitomo 1992) |
+| `QuantoVanillaOption` | `AnalyticQuantoEngine` (Reiner 1992) |
+| `ForwardStartOption` | `AnalyticForwardStartEngine` (Rubinstein 1991) |
+| `ChooserOption` | `AnalyticChooserEngine` (Rubinstein 1991) |
+| `SpreadOption` | `KirkSpreadEngine` (Kirk 1995) |
+| `VarianceSwap` | `AnalyticVarianceSwapEngine` (Carr-Madan log-contract replication) |
 | `DigitalOption` | `AnalyticDigitalEngine`, `McGbmEngine` |
+| `InverseOption` | `HestonInverseOptionEngine`, Inverse Black-76 (`quant_models::inverse_option`) |
+| `InverseBarrierOption` | `AnalyticInverseBarrierEngine` (Reiner-Rubinstein numeraire change) |
 | `FixedRateBond`, `ZeroCouponBond`, `FloatingRateBond` | `DiscountingBondEngine` |
+| `CallableFixedRateBond` | `TreeCallableFixedRateBondEngine` (Hull-White 1F trinomial tree) |
+| `ConvertibleFixedRateBond` | `TsiveriotisFernandesEngine` (split-credit CRR tree) |
 | `VanillaSwap`, `OisSwap` | `DiscountingSwapEngine` |
+| `CapFloor`, `ForwardRateAgreement` | `BlackCapFloorEngine`, `DiscountingFraEngine` |
 | `Swaption` | `BlackSwaptionEngine`, `BachelierSwaptionEngine` |
-| `CreditDefaultSwap` | `MidpointCdsEngine` |
+| `CreditDefaultSwap` | `IsdaCdsEngine`, `MidpointCdsEngine` |
+| `SyntheticCdo` | `GaussianLhpCdoEngine` (Vasicek 1-factor LHP) |
+| `CdsOption` | `BlackCdsOptionEngine` (Black-76 on forward CDS spread) |
 | `StructuredNote` | `PayoffDslMcEngine` |
 
 ## Comparing American Option Engines

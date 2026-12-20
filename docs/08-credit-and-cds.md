@@ -1,6 +1,6 @@
-# Chapter 8: Credit Curves & CDS
+# Chapter 8: Credit Curves, CDS, CDO & CDS Options
 
-`quant-credit` (re-exported as `quant_rs::credit`) implements the ISDA Standard Model hazard-rate framework for single-name credit default swaps, CDX indices, and Gaussian-copula CDO tranches.
+`quant-credit` (re-exported as `quant_rs::credit`) implements the ISDA Standard Model hazard-rate framework for single-name credit default swaps, CDX indices, Gaussian-copula CDO tranches, and Black-76 CDS options.
 
 ## Piecewise-Constant Hazard Curves
 
@@ -45,6 +45,11 @@ let pv = MidpointCdsEngine.price(&cds, &ctx)?;
 ## Computing CS01 via `MarketContext`
 
 Attach `hazard_curve: Some(HazardCurveId::from("ACME_5Y"))` in `RiskTargets` and call `compute_numerical_greeks` to obtain exact central-difference CS01 via `BumpSpec::HazardParallelBump`.
+
+## Synthetic CDO Tranches & CDS Options (`v0.2.0`)
+
+- **`SyntheticCdo` (`GaussianLhpCdoEngine`)**: prices attachment/detachment tranches `[K_1, K_2]` on a homogeneous credit portfolio using the 1-factor Vasicek Gaussian Large Homogeneous Portfolio (LHP) copula with quadrature over the systematic factor.
+- **`CdsOption` (`BlackCdsOptionEngine`)**: prices payer/receiver Credit Default Swaptions using Black-76 on the forward par CDS spread, supporting both knock-out-on-default and front-end protection conventions.
 
 ## How This Differs from C++ QuantLib (`quantlibguide.com`)
 

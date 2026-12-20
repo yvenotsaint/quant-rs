@@ -175,7 +175,7 @@ pub fn inverse_option_price_and_greeks(
 }
 
 /// Coin-margined, coin-settled European option with non-zero coin discounting rate `r_coin`
-/// (e.g. staking / coin borrow yield). Collapses identically to [`inverse_option`] when `r_coin == 0.0`.
+/// (e.g. staking / coin borrow yield). Collapses identically to [`inverse_option_price_and_greeks`] when `r_coin == 0.0`.
 ///
 /// Under the coin risk-neutral measure with discount factor `df_coin = exp(-r_coin * T)`:
 /// `V_coin = df_coin * V_coin(r=0)`, with exact `theta_coin` adjusted by `+r_coin * price_coin`.
