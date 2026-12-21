@@ -32,6 +32,16 @@ let greeks = compute_numerical_greeks(&ctx, &targets, &cfg, |m| {
 })?;
 ```
 
+## Higher-Order Greeks & Parametric Smile Sensitivities
+
+Alongside generic finite-difference Greeks, option analytics follow the **calendar-time decay** sign convention (\\(\partial / \partial t = -\partial / \partial T\\) for Theta, Charm, Veta, and Color) and support:
+
+- **2nd-order Greeks**: `Vanna` (\\(\partial\Delta/\partial\sigma\\)), `Volga` / `Vomma` (\\(\partial\mathcal{V}/\partial\sigma\\)), `Charm` (\\(-\partial\Delta/\partial T\\)), `Veta` (\\(-\partial\mathcal{V}/\partial T\\)).
+- **3rd-order & Strike (Dual) Greeks**: `Speed` (\\(\partial\Gamma/\partial S\\)), `Zomma` (\\(\partial\Gamma/\partial\sigma\\)), `Color` (\\(-\partial\Gamma/\partial T\\)), `Ultima` (\\(\partial\text{Volga}/\partial\sigma\\)), `Dual Delta` (\\(\partial V/\partial K\\)), `Dual Gamma` (\\(\partial^2 V/\partial K^2\\)).
+- **Parametric Smile Surface Sensitivities (`NΔ REGA` & `NΔ SEGA`)**: For any target wing delta pillar \\(\delta \in (0, 0.5)\\) (e.g. `25Δ` with \\(\Phi^{-1}(0.75) \approx 0.6745\\), or `10Δ` with \\(\Phi^{-1}(0.90) \approx 1.2816\\)):
+  - **Lognormal (BSM / Black-76 / GK / SABR)**: \\(k = \ln(K/F)\\), \\(k_\delta = \Phi^{-1}(1-\delta)\,\sigma\sqrt{T}\\), with skew bump \\(\Delta\sigma_{\text{RR},\delta}(k) = \frac{k}{2\,k_\delta}\Delta v\\) (`REGA`) and butterfly bump \\(\Delta\sigma_{\text{BF},\delta}(k) = (k/k_\delta)^2 \Delta v\\) (`SEGA`).
+  - **Normal (Bachelier)**: \\(m = K - F\\), \\(m_\delta = \Phi^{-1}(1-\delta)\,\sigma_N\sqrt{T}\\), with \\(\Delta\sigma_{\text{RR},\delta}(m) = \frac{m}{2\,m_\delta}\Delta v_N\\) and \\(\Delta\sigma_{\text{BF},\delta}(m) = (m/m_\delta)^2 \Delta v_N\\).
+
 ## Deterministic Parallel Scenario Grids
 
 Enable `quant-market/parallel` (Rayon) to evaluate arbitrary `BumpSpec` grids (such as a 5×5 Spot × Vol surface) across CPU cores while preserving exact deterministic index ordering:

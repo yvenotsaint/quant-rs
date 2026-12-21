@@ -11,7 +11,10 @@ Every accrual factor \\(\tau(d_1, d_2)\\) is computed via `DayCountConvention::y
 | `Act365F` | \\(\frac{d_2 - d_1}{365}\\) | Equity options, GBP/RUB money markets, Black-Scholes time to expiry |
 | `Act360` | \\(\frac{d_2 - d_1}{360}\\) | USD/EUR money market deposits, SOFR/EURIBOR floating legs, CDS |
 | `ActActIsda` | \\(\frac{n_{\text{leap}}}{366} + \frac{n_{\text{non-leap}}}{365}\\) | Government bonds, ISDA swaps |
+| `ActActIcma` | \\(\frac{d_2 - d_1}{f \cdot d_{\text{period}}}\\) | Fixed-coupon sovereign bonds (UST, Bund, Gilt) |
 | `Thirty360` | \\(\frac{360(Y_2-Y_1) + 30(M_2-M_1) + (D_2-D_1)}{360}\\) | US corporate bonds, USD swap fixed legs |
+| `ThirtyE360` | \\(\frac{360(Y_2-Y_1) + 30(M_2-M_1) + (\min(D_2,30) - \min(D_1,30))}{360}\\) | Eurobonds, substitution bonds, EUR/CHF fixed legs |
+| `Bus252` | \\(\frac{n_{\text{bus}}}{252}\\) | Brazilian / business-day-basis money markets |
 
 ```rust
 use chrono::NaiveDate;
@@ -27,7 +30,10 @@ let tau_30_360 = DayCountConvention::Thirty360.year_fraction(d1, d2);
 
 ## Financial Calendars & Business-Day Rolling
 
-`FinancialCalendar` models regional holiday schedules (`Moex`, `Usny`, `Nyse`, `Gblo`, `Target2`, `WeekendsOnly`, `Crypto`) and implements the `HolidayCalendar` trait (`is_business_day`, `adjust`, `advance_business_days`).
+`FinancialCalendar` models regional holiday schedules (`Moex`, `Usny`, `Nyse`, `Gblo`, `Target2`, `Cnbe`, `Chzu`, `WeekendsOnly`, `Crypto`) and implements the `HolidayCalendar` trait (`is_business_day`, `adjust`, `advance_business_days`).
+
+- `Cnbe` covers China Interbank / Beijing (CNY bonds & RUSFARCNY OIS)
+- `Chzu` covers Zurich / SIX (CHF bonds & swaps)
 
 Supported `RollConvention` variants:
 - `Following` — roll forward to the next business day
