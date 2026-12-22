@@ -718,23 +718,38 @@ impl PricingEngine<BarrierOption> for FdBlackScholesBarrierEngine {
             opt.day_count,
             ctx,
         )?;
-        if [spot, opt.strike, opt.barrier]
-            .iter()
-            .any(|level| !level.is_finite() || *level <= 0.0)
-        {
-            return Err(EngineError::Numerical(
-                "barrier option requires spot > 0, strike > 0, barrier > 0".into(),
-            ));
-        }
-        let breached = match opt.barrier_kind {
-            BarrierKind::UpIn | BarrierKind::UpOut => spot >= opt.barrier,
-            BarrierKind::DownIn | BarrierKind::DownOut => spot <= opt.barrier,
-        };
+        check_barrier_terms(opt, spot)?;
+        let breached = is_beyond_barrier(opt, spot);
         if breached && is_knockout(opt) {
-            return Ok(PricingResult::from_npv(0.0));
+            // Knocked out now, so the rebate is due now.
+            return Ok(PricingResult::from_npv(opt.rebate));
         }
-        let npv = self.solve_on_grid(opt, (spot, r, q, sigma, t), breached)?;
+        let inputs = (spot, r, q, sigma, t);
+        let mut npv = self.solve_on_grid(opt, inputs, breached)?;
+        if opt.rebate > 0.0 && !breached {
+            npv += self.solve_rebate_on_grid(opt, inputs)?;
+        }
         Ok(PricingResult::from_npv(npv))
+    }
+}
+
+fn check_barrier_terms(opt: &BarrierOption, spot: f64) -> Result<(), EngineError> {
+    let levels_ok = [spot, opt.strike, opt.barrier]
+        .iter()
+        .all(|level| level.is_finite() && *level > 0.0);
+    if levels_ok && opt.rebate.is_finite() && opt.rebate >= 0.0 {
+        return Ok(());
+    }
+    Err(EngineError::Numerical(
+        "barrier option requires spot > 0, strike > 0, barrier > 0, rebate >= 0".into(),
+    ))
+}
+
+/// Whether `s` is at or beyond the barrier.
+fn is_beyond_barrier(opt: &BarrierOption, s: f64) -> bool {
+    match opt.barrier_kind {
+        BarrierKind::UpIn | BarrierKind::UpOut => s >= opt.barrier,
+        BarrierKind::DownIn | BarrierKind::DownOut => s <= opt.barrier,
     }
 }
 
@@ -751,6 +766,11 @@ fn is_knockout(opt: &BarrierOption) -> bool {
 }
 
 impl FdBlackScholesBarrierEngine {
+    /// Upper grid limit as a multiple of the strike, which is how the scheme takes it.
+    fn s_max_in_strikes(&self, opt: &BarrierOption, spot: f64) -> f64 {
+        opt.strike.max(spot).max(opt.barrier) * self.s_max_mult / opt.strike
+    }
+
     /// Finite-difference price for `(spot, r, q, sigma, t)`.
     ///
     /// `breached` means the spot is already at or beyond the barrier of a knock-in, which is then
@@ -761,8 +781,6 @@ impl FdBlackScholesBarrierEngine {
         (spot, r, q, sigma, t): (f64, f64, f64, f64, f64),
         breached: bool,
     ) -> Result<f64, EngineError> {
-        // The scheme takes its upper limit as a multiple of the strike.
-        let s_max_mult = opt.strike.max(spot).max(opt.barrier) * self.s_max_mult / opt.strike;
         let payoff = |s: f64| match opt.kind {
             OptionKind::Call => (s - opt.strike).max(0.0),
             OptionKind::Put => (opt.strike - s).max(0.0),
@@ -775,7 +793,7 @@ impl FdBlackScholesBarrierEngine {
             t,
             self.n_price,
             self.n_time,
-            s_max_mult,
+            self.s_max_in_strikes(opt, spot),
             payoff,
         );
         let s_max = scheme.s_max;
@@ -791,6 +809,53 @@ impl FdBlackScholesBarrierEngine {
             scheme.solve_with_barrier(bc_lo, bc_hi, signed_barrier(opt), &obs_dates, is_knockout(opt))
         };
         solved.map_err(|e| EngineError::Numerical(e.to_string()))?;
+        Ok(scheme.interpolate(spot))
+    }
+
+    /// Value of the rebate alone, with the barrier not yet touched.
+    ///
+    /// A knock-out pays it when the barrier is hit, so its value is the rebate at and beyond the
+    /// barrier. A knock-in pays it at expiry if the barrier was never hit, so its value there is
+    /// zero.
+    fn solve_rebate_on_grid(
+        &self,
+        opt: &BarrierOption,
+        (spot, r, q, sigma, t): (f64, f64, f64, f64, f64),
+    ) -> Result<f64, EngineError> {
+        let (beyond, at_expiry) = if is_knockout(opt) {
+            (opt.rebate, 0.0)
+        } else {
+            (0.0, opt.rebate)
+        };
+        let mut scheme = CnScheme::new_with_yield(
+            opt.strike,
+            r,
+            q,
+            sigma,
+            t,
+            self.n_price,
+            self.n_time,
+            self.s_max_in_strikes(opt, spot),
+            |s| if is_beyond_barrier(opt, s) { beyond } else { at_expiry },
+        );
+        let (dx, dt) = (scheme.dx, scheme.dt);
+        let count_from = |first: f64| std::iter::successors(Some(first), |i| Some(i + 1.0));
+        for steps_taken in count_from(1.0).take(self.n_time) {
+            // Far from the barrier only the payment at expiry is left.
+            let far = at_expiry * (-r * steps_taken * dt).exp();
+            let (bc_lo, bc_hi) = match opt.barrier_kind {
+                BarrierKind::UpIn | BarrierKind::UpOut => (far, beyond),
+                BarrierKind::DownIn | BarrierKind::DownOut => (beyond, far),
+            };
+            scheme
+                .step(bc_lo, bc_hi)
+                .map_err(|e| EngineError::Numerical(e.to_string()))?;
+            for (value, i) in scheme.v.iter_mut().zip(count_from(0.0)) {
+                if is_beyond_barrier(opt, i * dx) {
+                    *value = beyond;
+                }
+            }
+        }
         Ok(scheme.interpolate(spot))
     }
 }
