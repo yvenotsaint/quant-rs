@@ -1,7 +1,7 @@
 //! Authoritative day-count conventions and accrued-interest helpers shared
 //! across `pricing-engine` and `valuation-core`.
 
-use chrono::{Datelike, NaiveDate};
+use chrono::{Datelike, Months, NaiveDate};
 use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::str::FromStr;
@@ -94,23 +94,23 @@ impl DayCountConvention {
             return 0.0;
         }
         match self {
-            Self::Act360 => (end - start).num_days() as f64 / 360.0,
-            Self::Act365F => (end - start).num_days() as f64 / 365.0,
-            Self::Act36525 => (end - start).num_days() as f64 / 365.25,
+            Self::Act360 => days_between(start, end) / 360.0,
+            Self::Act365F => days_between(start, end) / 365.0,
+            Self::Act36525 => days_between(start, end) / 365.25,
             Self::ActActIsda => act_act_isda(start, end),
             Self::ActActIcma => act_act_icma_notional(start, end),
             Self::Thirty360 => thirty_360_us(start, end),
             Self::ThirtyE360 => thirty_e_360(start, end),
             Self::Bus252 => {
-                let mut biz = 0u64;
+                let mut biz = 0_u32;
                 let mut d = start;
                 while d < end {
                     if calendar.is_business_day(d) {
-                        biz += 1;
+                        biz = biz.saturating_add(1);
                     }
                     d = d.succ_opt().unwrap_or(end);
                 }
-                biz as f64 / 252.0
+                f64::from(biz) / 252.0
             }
         }
     }
@@ -131,7 +131,7 @@ impl DayCountConvention {
         if self == Self::ActActIcma {
             if let (Some(rs), Some(re)) = (ref_start, ref_end) {
                 if re > rs {
-                    let freq = freq_per_year.unwrap_or(1).max(1) as f64;
+                    let freq = f64::from(freq_per_year.unwrap_or(1).max(1));
                     return act_act_icma_period(start, end, rs, re, freq);
                 }
             }
@@ -166,6 +166,11 @@ pub fn year_fraction(start: NaiveDate, end: NaiveDate, dcc: &str) -> f64 {
     conv.year_fraction(start, end)
 }
 
+/// Calendar days from `start` to `end`; negative when `end` is earlier.
+fn days_between(start: NaiveDate, end: NaiveDate) -> f64 {
+    f64::from(end.num_days_from_ce()) - f64::from(start.num_days_from_ce())
+}
+
 /// Exact ISDA Actual/Actual year fraction across calendar-year boundaries.
 pub fn act_act_isda(start: NaiveDate, end: NaiveDate) -> f64 {
     if end <= start {
@@ -174,14 +179,15 @@ pub fn act_act_isda(start: NaiveDate, end: NaiveDate) -> f64 {
     let mut cur = start;
     let mut total = 0.0;
     while cur.year() < end.year() {
-        let next_jan1 = NaiveDate::from_ymd_opt(cur.year() + 1, 1, 1).expect("valid year");
+        // January 1 of a year no later than `end`'s always exists.
+        let next_jan1 = NaiveDate::from_ymd_opt(cur.year().saturating_add(1), 1, 1).unwrap_or(end);
         let seg_end = end.min(next_jan1);
         let denom = if is_leap_year(cur.year()) {
             366.0
         } else {
             365.0
         };
-        total += (seg_end - cur).num_days() as f64 / denom;
+        total += days_between(cur, seg_end) / denom;
         cur = seg_end;
     }
     if cur < end {
@@ -190,7 +196,7 @@ pub fn act_act_isda(start: NaiveDate, end: NaiveDate) -> f64 {
         } else {
             365.0
         };
-        total += (end - cur).num_days() as f64 / denom;
+        total += days_between(cur, end) / denom;
     }
     total
 }
@@ -208,8 +214,8 @@ pub fn act_act_icma_period(
         return 0.0;
     }
     if start >= ref_start && end <= ref_end {
-        let period_days = (ref_end - ref_start).num_days() as f64;
-        return (end - start).num_days() as f64 / (freq * period_days);
+        let period_days = days_between(ref_start, ref_end);
+        return days_between(start, end) / (freq * period_days);
     }
 
     // Split across notional periods stepping from ref_start/ref_end.
@@ -221,21 +227,21 @@ pub fn act_act_icma_period(
 
     while p_end <= cur {
         p_start = p_end;
-        p_end = add_months_clamped(p_start, approx_months);
+        p_end = add_months_saturating(p_start, approx_months);
     }
     while p_start > cur {
         p_end = p_start;
-        p_start = add_months_clamped(p_end, -approx_months);
+        p_start = add_months_saturating(p_end, approx_months.saturating_neg());
     }
 
     while cur < end {
         let seg_end = end.min(p_end);
-        let period_days = (p_end - p_start).num_days().max(1) as f64;
-        total += (seg_end - cur).num_days() as f64 / (freq * period_days);
+        let period_days = days_between(p_start, p_end).max(1.0);
+        total += days_between(cur, seg_end) / (freq * period_days);
         cur = seg_end;
         if cur < end {
             p_start = p_end;
-            p_end = add_months_clamped(p_start, approx_months);
+            p_end = add_months_saturating(p_start, approx_months);
         }
     }
     total
@@ -244,8 +250,17 @@ pub fn act_act_icma_period(
 /// ICMA fallback when no explicit coupon schedule boundaries are given: uses notional 1-year
 /// reference periods anchored at `start`.
 fn act_act_icma_notional(start: NaiveDate, end: NaiveDate) -> f64 {
-    let ref_end = add_months_clamped(start, 12);
+    let ref_end = add_months_saturating(start, 12);
     act_act_icma_period(start, end, start, ref_end, 1.0)
+}
+
+/// 30/360 fraction from `start`'s to `end`'s month, with adjusted days `d1` and `d2`.
+/// Every term is a small whole number, so the sum before the division is exact.
+fn thirty_360_fraction(start: NaiveDate, d1: u32, end: NaiveDate, d2: u32) -> f64 {
+    let years = f64::from(end.year()) - f64::from(start.year());
+    let months = f64::from(end.month()) - f64::from(start.month());
+    let days = f64::from(d2) - f64::from(d1);
+    (360.0 * years + 30.0 * months + days) / 360.0
 }
 
 /// ISDA/NASD 30/360 US Bond Basis (`30/360`), including the February end-of-month rule.
@@ -253,9 +268,8 @@ pub fn thirty_360_us(start: NaiveDate, end: NaiveDate) -> f64 {
     if end <= start {
         return 0.0;
     }
-    let is_last_feb = |d: NaiveDate| -> bool {
-        d.month() == 2 && d.day() == days_in_month(d.year(), 2)
-    };
+    let is_last_feb =
+        |d: NaiveDate| -> bool { d.month() == 2 && d.day() == days_in_month(d.year(), 2) };
     let mut d1 = start.day();
     let mut d2 = end.day();
     if is_last_feb(start) && is_last_feb(end) {
@@ -267,11 +281,7 @@ pub fn thirty_360_us(start: NaiveDate, end: NaiveDate) -> f64 {
     if d2 == 31 && d1 >= 30 {
         d2 = 30;
     }
-    let y1 = start.year() as i64;
-    let y2 = end.year() as i64;
-    let m1 = start.month() as i64;
-    let m2 = end.month() as i64;
-    (360 * (y2 - y1) + 30 * (m2 - m1) + (d2 as i64 - d1 as i64)) as f64 / 360.0
+    thirty_360_fraction(start, d1, end, d2)
 }
 
 /// Eurobond Basis `30E/360`.
@@ -279,13 +289,7 @@ pub fn thirty_e_360(start: NaiveDate, end: NaiveDate) -> f64 {
     if end <= start {
         return 0.0;
     }
-    let d1 = start.day().min(30) as i64;
-    let d2 = end.day().min(30) as i64;
-    let y1 = start.year() as i64;
-    let y2 = end.year() as i64;
-    let m1 = start.month() as i64;
-    let m2 = end.month() as i64;
-    (360 * (y2 - y1) + 30 * (m2 - m1) + (d2 - d1)) as f64 / 360.0
+    thirty_360_fraction(start, start.day().min(30), end, end.day().min(30))
 }
 
 /// Accrual fraction of a single coupon period `[last_coupon, next_coupon]` elapsed at `settlement`.
@@ -302,17 +306,13 @@ pub fn accrued_fraction(
     if settlement >= next_coupon {
         return 1.0;
     }
-    match dcc {
-        DayCountConvention::ActActIcma => {
-            let num = (settlement - last_coupon).num_days() as f64;
-            let den = (next_coupon - last_coupon).num_days().max(1) as f64;
-            num / den
-        }
-        _ => {
-            let freq = freq_per_year.max(1) as f64;
-            (dcc.year_fraction(last_coupon, settlement) * freq).min(1.0)
-        }
+    if dcc == DayCountConvention::ActActIcma {
+        let num = days_between(last_coupon, settlement);
+        let den = days_between(last_coupon, next_coupon).max(1.0);
+        return num / den;
     }
+    let freq = f64::from(freq_per_year.max(1));
+    (dcc.year_fraction(last_coupon, settlement) * freq).min(1.0)
 }
 
 /// Accrued interest per bond given `annual_coupon_amount` (i.e. `coupon_rate * face`),
@@ -325,19 +325,30 @@ pub fn accrued_interest(
     freq_per_year: u32,
     dcc: DayCountConvention,
 ) -> f64 {
-    let freq = freq_per_year.max(1) as f64;
+    let freq = f64::from(freq_per_year.max(1));
     let periodic_coupon = annual_coupon_amount / freq;
     periodic_coupon * accrued_fraction(last_coupon, settlement, next_coupon, freq_per_year, dcc)
 }
 
-/// Add `months` (positive or negative) to `date`, clamping day-of-month to the target month's length.
-pub(crate) fn add_months_clamped(date: NaiveDate, months: i32) -> NaiveDate {
-    let total_months = date.year() * 12 + (date.month() as i32 - 1) + months;
-    let new_year = total_months.div_euclid(12);
-    let new_month = (total_months.rem_euclid(12) + 1) as u32;
-    let max_day = days_in_month(new_year, new_month);
-    let new_day = date.day().min(max_day);
-    NaiveDate::from_ymd_opt(new_year, new_month, new_day).expect("valid clamped date")
+/// Add `months` (positive or negative) to `date`, clamping day-of-month to the target month's
+/// length. `None` outside the supported date range.
+pub(crate) fn add_months(date: NaiveDate, months: i32) -> Option<NaiveDate> {
+    let count = Months::new(months.unsigned_abs());
+    if months < 0 {
+        date.checked_sub_months(count)
+    } else {
+        date.checked_add_months(count)
+    }
+}
+
+/// [`add_months`] that stops at the first or last representable date.
+fn add_months_saturating(date: NaiveDate, months: i32) -> NaiveDate {
+    let limit = if months < 0 {
+        NaiveDate::MIN
+    } else {
+        NaiveDate::MAX
+    };
+    add_months(date, months).unwrap_or(limit)
 }
 
 pub(crate) fn days_in_month(year: i32, month: u32) -> u32 {

@@ -81,23 +81,22 @@ impl Compounding {
         if t == 0.0 {
             return Ok(1.0);
         }
-        match self {
-            Self::Continuous => Ok((-r * t).exp()),
-            Self::Simple => {
-                let denom = 1.0 + r * t;
-                if denom <= 0.0 {
-                    return Err(ConventionError::InvalidTimeOrRate);
-                }
-                Ok(1.0 / denom)
-            }
-            _ => {
-                let m = self.periods_per_year().expect("discrete compounding");
+        match self.periods_per_year() {
+            Some(m) => {
                 let base = 1.0 + r / m;
                 if base <= 0.0 {
                     return Err(ConventionError::InvalidTimeOrRate);
                 }
                 Ok(base.powf(-m * t))
             }
+            None if self == Self::Simple => {
+                let denom = 1.0 + r * t;
+                if denom <= 0.0 {
+                    return Err(ConventionError::InvalidTimeOrRate);
+                }
+                Ok(1.0 / denom)
+            }
+            None => Ok((-r * t).exp()),
         }
     }
 
@@ -115,23 +114,22 @@ impl Compounding {
         if t == 0.0 {
             return Ok(0.0);
         }
-        match self {
-            Self::Continuous => Ok(-t * (-r * t).exp()),
-            Self::Simple => {
-                let denom = 1.0 + r * t;
-                if denom <= 0.0 {
-                    return Err(ConventionError::InvalidTimeOrRate);
-                }
-                Ok(-t / (denom * denom))
-            }
-            _ => {
-                let m = self.periods_per_year().expect("discrete compounding");
+        match self.periods_per_year() {
+            Some(m) => {
                 let u = 1.0 + r / m;
                 if u <= 0.0 {
                     return Err(ConventionError::InvalidTimeOrRate);
                 }
                 Ok(-t * u.powf(-m * t - 1.0))
             }
+            None if self == Self::Simple => {
+                let denom = 1.0 + r * t;
+                if denom <= 0.0 {
+                    return Err(ConventionError::InvalidTimeOrRate);
+                }
+                Ok(-t / (denom * denom))
+            }
+            None => Ok(-t * (-r * t).exp()),
         }
     }
 
@@ -143,23 +141,22 @@ impl Compounding {
         if t == 0.0 {
             return Ok(0.0);
         }
-        match self {
-            Self::Continuous => Ok(t * t * (-r * t).exp()),
-            Self::Simple => {
-                let denom = 1.0 + r * t;
-                if denom <= 0.0 {
-                    return Err(ConventionError::InvalidTimeOrRate);
-                }
-                Ok(2.0 * t * t / (denom * denom * denom))
-            }
-            _ => {
-                let m = self.periods_per_year().expect("discrete compounding");
+        match self.periods_per_year() {
+            Some(m) => {
                 let u = 1.0 + r / m;
                 if u <= 0.0 {
                     return Err(ConventionError::InvalidTimeOrRate);
                 }
                 Ok(t * (m * t + 1.0) * u.powf(-m * t - 2.0) / m)
             }
+            None if self == Self::Simple => {
+                let denom = 1.0 + r * t;
+                if denom <= 0.0 {
+                    return Err(ConventionError::InvalidTimeOrRate);
+                }
+                Ok(2.0 * t * t / (denom * denom * denom))
+            }
+            None => Ok(t * t * (-r * t).exp()),
         }
     }
 
@@ -168,13 +165,10 @@ impl Compounding {
         if !df.is_finite() || df <= 0.0 || !t.is_finite() || t <= 0.0 {
             return Err(ConventionError::InvalidTimeOrRate);
         }
-        match self {
-            Self::Continuous => Ok(-df.ln() / t),
-            Self::Simple => Ok((1.0 / df - 1.0) / t),
-            _ => {
-                let m = self.periods_per_year().expect("discrete compounding");
-                Ok(m * (df.powf(-1.0 / (m * t)) - 1.0))
-            }
+        match self.periods_per_year() {
+            Some(m) => Ok(m * (df.powf(-1.0 / (m * t)) - 1.0)),
+            None if self == Self::Simple => Ok((1.0 / df - 1.0) / t),
+            None => Ok(-df.ln() / t),
         }
     }
 

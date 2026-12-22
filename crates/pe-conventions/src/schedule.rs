@@ -3,12 +3,17 @@
 //! Includes both simple fractional `(accrual_fraction, pay_time_years)` schedules
 //! aligned with `pricing.v1.SwapLegPeriod` and full dated calendar-adjusted schedules.
 
-use chrono::{Datelike, Duration, NaiveDate};
+use chrono::{Datelike, Days, NaiveDate};
 use serde::{Deserialize, Serialize};
 
-use crate::calendars::{adjust_date, HolidayCalendar, RollConvention};
-use crate::day_count::{add_months_clamped, days_in_month, DayCountConvention};
+use crate::calendars::{adjust_date, shift_business_days, HolidayCalendar, RollConvention};
+use crate::day_count::{add_months, days_in_month, DayCountConvention};
 use crate::ConventionError;
+
+const DAYS_PER_WEEK: Days = Days::new(7);
+
+/// Longest exercise schedule that is generated; later dates are dropped.
+const MAX_EXERCISE_DATES: usize = 10_000;
 
 /// Payment / reset frequency.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -115,16 +120,26 @@ pub struct SchedulePeriod {
 
 /// Return the next ISDA 20th IMM date (Mar 20, Jun 20, Sep 20, Dec 20) strictly after `date`
 /// (or on `date` if `include_today` is true and `date` is already a 20th IMM date).
+///
+/// # Panics
+///
+/// Panics if that date is past the range `NaiveDate` supports.
 pub fn next_twentieth_imm(date: NaiveDate, include_today: bool) -> NaiveDate {
-    let imm_months = [3u32, 6, 9, 12];
-    let y = date.year();
-    for &m in &imm_months {
-        let cand = NaiveDate::from_ymd_opt(y, m, 20).unwrap();
-        if (include_today && cand >= date) || (!include_today && cand > date) {
-            return cand;
-        }
-    }
-    NaiveDate::from_ymd_opt(y + 1, 3, 20).unwrap()
+    checked_next_twentieth_imm(date, include_today).unwrap()
+}
+
+fn checked_next_twentieth_imm(date: NaiveDate, include_today: bool) -> Option<NaiveDate> {
+    let year = date.year();
+    let this_year = [3, 6, 9, 12]
+        .into_iter()
+        .filter_map(|month| NaiveDate::from_ymd_opt(year, month, 20))
+        .find(|&candidate| candidate > date || (include_today && candidate == date));
+    this_year.or_else(|| NaiveDate::from_ymd_opt(year.checked_add(1)?, 3, 20))
+}
+
+/// Error for a schedule that would run past the dates `NaiveDate` can represent.
+fn out_of_range() -> ConventionError {
+    ConventionError::InvalidSchedule("date out of supported range".into())
 }
 
 /// Generate an ISDA `TwentiethIMM` quarterly CDS schedule from `effective` through
@@ -139,30 +154,104 @@ pub fn generate_imm_schedule(
             "termination must be after effective".into(),
         ));
     }
-    let final_imm = next_twentieth_imm(termination, true);
+    let final_imm = checked_next_twentieth_imm(termination, true).ok_or_else(out_of_range)?;
     let mut dates = vec![effective];
-    let mut cur = next_twentieth_imm(effective, false);
+    let mut cur = checked_next_twentieth_imm(effective, false).ok_or_else(out_of_range)?;
     while cur < final_imm {
         dates.push(cur);
-        cur = next_twentieth_imm(cur, false);
+        cur = checked_next_twentieth_imm(cur, false).ok_or_else(out_of_range)?;
     }
-    if *dates.last().unwrap() < final_imm {
+    if dates.last().is_some_and(|&last| last < final_imm) {
         dates.push(final_imm);
     }
-    let mut periods = Vec::with_capacity(dates.len().saturating_sub(1));
-    for w in dates.windows(2) {
-        let s = w[0];
-        let e = w[1];
-        periods.push(SchedulePeriod {
-            unadjusted_start: s,
-            unadjusted_end: e,
-            accrual_start: s,
-            accrual_end: e,
-            payment_date: e,
-            accrual_fraction: day_count.year_fraction(s, e),
+    let periods = dates
+        .iter()
+        .zip(dates.iter().skip(1))
+        .map(|(&start, &end)| SchedulePeriod {
+            unadjusted_start: start,
+            unadjusted_end: end,
+            accrual_start: start,
+            accrual_end: end,
+            payment_date: end,
+            accrual_fraction: day_count.year_fraction(start, end),
         });
+    Ok(periods.collect())
+}
+
+/// `date` moved by `days` business days; a lag of 0 leaves it alone, even on a holiday.
+fn apply_lag<C: HolidayCalendar + ?Sized>(date: NaiveDate, days: i32, calendar: &C) -> NaiveDate {
+    if days == 0 {
+        date
+    } else {
+        shift_business_days(date, days, calendar)
     }
-    Ok(periods)
+}
+
+#[derive(Clone, Copy)]
+enum Direction {
+    Forward,
+    Backward,
+}
+
+/// Unadjusted date one `frequency` step from `date`, keeping month ends under `EndOfMonth`.
+fn step_date(
+    date: NaiveDate,
+    frequency: Frequency,
+    roll: RollConvention,
+    direction: Direction,
+) -> Result<NaiveDate, ConventionError> {
+    let stepped = match (frequency.months_step(), direction) {
+        (Some(months), Direction::Forward) => add_months(date, months),
+        (Some(months), Direction::Backward) => add_months(date, months.saturating_neg()),
+        (None, Direction::Forward) => date.checked_add_days(DAYS_PER_WEEK),
+        (None, Direction::Backward) => date.checked_sub_days(DAYS_PER_WEEK),
+    };
+    let raw = stepped.ok_or_else(out_of_range)?;
+    if frequency.months_step().is_some() && roll == RollConvention::EndOfMonth && is_eom(date) {
+        let month_end = days_in_month(raw.year(), raw.month());
+        return Ok(raw.with_day(month_end).unwrap_or(raw));
+    }
+    Ok(raw)
+}
+
+/// Unadjusted period boundaries in ascending order, both ends included.
+fn unadjusted_dates(
+    effective: NaiveDate,
+    termination: NaiveDate,
+    frequency: Frequency,
+    roll: RollConvention,
+    stub: StubRule,
+) -> Result<Vec<NaiveDate>, ConventionError> {
+    if frequency == Frequency::Zero {
+        return Ok(vec![effective, termination]);
+    }
+    let (from, to, direction) = match stub {
+        StubRule::ShortInitial | StubRule::LongInitial => {
+            (termination, effective, Direction::Backward)
+        }
+        StubRule::ShortFinal | StubRule::LongFinal => (effective, termination, Direction::Forward),
+    };
+    let merges_stub = matches!(stub, StubRule::LongInitial | StubRule::LongFinal);
+
+    let mut dates = vec![from];
+    let mut cur = from;
+    loop {
+        cur = step_date(cur, frequency, roll, direction)?;
+        let overshoots = match direction {
+            Direction::Forward => cur > to,
+            Direction::Backward => cur < to,
+        };
+        if overshoots || cur == to {
+            if merges_stub && overshoots && dates.len() >= 2 {
+                dates.pop();
+            }
+            dates.push(to);
+            break;
+        }
+        dates.push(cur);
+    }
+    dates.sort_unstable();
+    Ok(dates)
 }
 
 /// Generate a dated, business-day-adjusted accrual & payment schedule.
@@ -182,113 +271,29 @@ pub fn generate_dated_schedule<C: HolidayCalendar + ?Sized>(
         ));
     }
 
-    if frequency == Frequency::Zero {
-        let start = adjust_date(effective, roll, calendar);
-        let end = adjust_date(termination, roll, calendar);
-        let pay = if payment_lag_days == 0 {
-            end
-        } else {
-            crate::calendars::shift_business_days(end, payment_lag_days, calendar)
-        };
-        let tau = day_count.year_fraction_with_period(
-            start,
-            end,
-            Some(effective),
-            Some(termination),
-            Some(1),
-        );
-        return Ok(vec![SchedulePeriod {
-            unadjusted_start: effective,
-            unadjusted_end: termination,
-            accrual_start: start,
-            accrual_end: end,
-            payment_date: pay,
-            accrual_fraction: tau,
-        }]);
-    }
-
-    let step = |d: NaiveDate, forward: bool| -> NaiveDate {
-        let sign = if forward { 1 } else { -1 };
-        match frequency.months_step() {
-            Some(m) => {
-                let raw = add_months_clamped(d, sign * m);
-                if roll == RollConvention::EndOfMonth && is_eom(d) {
-                    let max_d = days_in_month(raw.year(), raw.month());
-                    NaiveDate::from_ymd_opt(raw.year(), raw.month(), max_d).unwrap_or(raw)
-                } else {
-                    raw
-                }
+    let dates = unadjusted_dates(effective, termination, frequency, roll, stub)?;
+    let periods = dates
+        .iter()
+        .zip(dates.iter().skip(1))
+        .map(|(&start, &end)| {
+            let accrual_start = adjust_date(start, roll, calendar);
+            let accrual_end = adjust_date(end, roll, calendar);
+            SchedulePeriod {
+                unadjusted_start: start,
+                unadjusted_end: end,
+                accrual_start,
+                accrual_end,
+                payment_date: apply_lag(accrual_end, payment_lag_days, calendar),
+                accrual_fraction: day_count.year_fraction_with_period(
+                    accrual_start,
+                    accrual_end,
+                    Some(start),
+                    Some(end),
+                    Some(frequency.periods_per_year()),
+                ),
             }
-            None => d + Duration::days((sign * 7) as i64),
-        }
-    };
-
-    let mut unadj_dates = Vec::new();
-    match stub {
-        StubRule::ShortInitial | StubRule::LongInitial => {
-            let mut cur = termination;
-            unadj_dates.push(cur);
-            while cur > effective {
-                let prev = step(cur, false);
-                if prev <= effective {
-                    if stub == StubRule::LongInitial && unadj_dates.len() >= 2 && prev < effective {
-                        unadj_dates.pop();
-                    }
-                    unadj_dates.push(effective);
-                    break;
-                }
-                unadj_dates.push(prev);
-                cur = prev;
-            }
-            unadj_dates.reverse();
-        }
-        StubRule::ShortFinal | StubRule::LongFinal => {
-            let mut cur = effective;
-            unadj_dates.push(cur);
-            while cur < termination {
-                let next = step(cur, true);
-                if next >= termination {
-                    if stub == StubRule::LongFinal && unadj_dates.len() >= 2 && next > termination {
-                        unadj_dates.pop();
-                    }
-                    unadj_dates.push(termination);
-                    break;
-                }
-                unadj_dates.push(next);
-                cur = next;
-            }
-        }
-    }
-
-    let freq_num = frequency.periods_per_year();
-    let mut periods = Vec::with_capacity(unadj_dates.len().saturating_sub(1));
-    for w in unadj_dates.windows(2) {
-        let u_start = w[0];
-        let u_end = w[1];
-        let a_start = adjust_date(u_start, roll, calendar);
-        let a_end = adjust_date(u_end, roll, calendar);
-        let pay = if payment_lag_days == 0 {
-            a_end
-        } else {
-            crate::calendars::shift_business_days(a_end, payment_lag_days, calendar)
-        };
-        let tau = day_count.year_fraction_with_period(
-            a_start,
-            a_end,
-            Some(u_start),
-            Some(u_end),
-            Some(freq_num),
-        );
-        periods.push(SchedulePeriod {
-            unadjusted_start: u_start,
-            unadjusted_end: u_end,
-            accrual_start: a_start,
-            accrual_end: a_end,
-            payment_date: pay,
-            accrual_fraction: tau,
         });
-    }
-    Ok(periods)
+    Ok(periods.collect())
 }
 
 #[inline]
@@ -370,44 +375,20 @@ pub fn generate_floating_schedule<C: HolidayCalendar + ?Sized>(
         stub,
         payment_lag_days,
     )?;
-    let obs_shift = -observation_shift_days.abs();
-    let fix_shift = if fixing_lag_days > 0 {
-        -fixing_lag_days
-    } else {
-        fixing_lag_days
-    };
-    let out = base
-        .into_iter()
-        .map(|p| {
-            let fixing_date = if fix_shift == 0 {
-                p.accrual_start
-            } else {
-                crate::calendars::shift_business_days(p.accrual_start, fix_shift, calendar)
-            };
-            let observation_start = if obs_shift == 0 {
-                p.accrual_start
-            } else {
-                crate::calendars::shift_business_days(p.accrual_start, obs_shift, calendar)
-            };
-            let observation_end = if obs_shift == 0 {
-                p.accrual_end
-            } else {
-                crate::calendars::shift_business_days(p.accrual_end, obs_shift, calendar)
-            };
-            FloatingSchedulePeriod {
-                unadjusted_start: p.unadjusted_start,
-                unadjusted_end: p.unadjusted_end,
-                accrual_start: p.accrual_start,
-                accrual_end: p.accrual_end,
-                payment_date: p.payment_date,
-                fixing_date,
-                observation_start,
-                observation_end,
-                accrual_fraction: p.accrual_fraction,
-            }
-        })
-        .collect();
-    Ok(out)
+    let obs_shift = observation_shift_days.saturating_abs().saturating_neg();
+    let fix_shift = fixing_lag_days.saturating_abs().saturating_neg();
+    let periods = base.into_iter().map(|p| FloatingSchedulePeriod {
+        unadjusted_start: p.unadjusted_start,
+        unadjusted_end: p.unadjusted_end,
+        accrual_start: p.accrual_start,
+        accrual_end: p.accrual_end,
+        payment_date: p.payment_date,
+        fixing_date: apply_lag(p.accrual_start, fix_shift, calendar),
+        observation_start: apply_lag(p.accrual_start, obs_shift, calendar),
+        observation_end: apply_lag(p.accrual_end, obs_shift, calendar),
+        accrual_fraction: p.accrual_fraction,
+    });
+    Ok(periods.collect())
 }
 
 /// One exercise / termination opportunity with its business-day-shifted notice date.
@@ -434,14 +415,10 @@ pub fn generate_exercise_schedule<C: HolidayCalendar + ?Sized>(
     notice_period_days: i32,
     explicit_dates: &[NaiveDate],
 ) -> Result<Vec<ExerciseScheduleDate>, ConventionError> {
-    let notice_shift = -notice_period_days.abs();
+    let notice_shift = notice_period_days.saturating_abs().saturating_neg();
     let to_pair = |raw: NaiveDate| -> ExerciseScheduleDate {
         let exercise_date = adjust_date(raw, roll, calendar);
-        let notice_date = if notice_shift == 0 {
-            exercise_date
-        } else {
-            crate::calendars::shift_business_days(exercise_date, notice_shift, calendar)
-        };
+        let notice_date = apply_lag(exercise_date, notice_shift, calendar);
         ExerciseScheduleDate {
             notice_date,
             exercise_date,
@@ -449,7 +426,8 @@ pub fn generate_exercise_schedule<C: HolidayCalendar + ?Sized>(
     };
 
     if !explicit_dates.is_empty() {
-        let mut out: Vec<ExerciseScheduleDate> = explicit_dates.iter().copied().map(to_pair).collect();
+        let mut out: Vec<ExerciseScheduleDate> =
+            explicit_dates.iter().copied().map(to_pair).collect();
         out.sort_by_key(|e| e.exercise_date);
         out.dedup_by_key(|e| e.exercise_date);
         return Ok(out);
@@ -471,22 +449,12 @@ pub fn generate_exercise_schedule<C: HolidayCalendar + ?Sized>(
 
     let mut dates = Vec::new();
     let mut cur = first_exercise_date;
-    let mut guard = 0usize;
-    while cur <= last_exercise_date && guard < 10_000 {
+    for _ in 0..MAX_EXERCISE_DATES {
+        if cur > last_exercise_date {
+            break;
+        }
         dates.push(to_pair(cur));
-        cur = match frequency.months_step() {
-            Some(m) => {
-                let raw = add_months_clamped(cur, m);
-                if roll == RollConvention::EndOfMonth && is_eom(cur) {
-                    let max_d = days_in_month(raw.year(), raw.month());
-                    NaiveDate::from_ymd_opt(raw.year(), raw.month(), max_d).unwrap_or(raw)
-                } else {
-                    raw
-                }
-            }
-            None => cur + Duration::days(7),
-        };
-        guard += 1;
+        cur = step_date(cur, frequency, roll, Direction::Forward)?;
     }
     dates.dedup_by_key(|e| e.exercise_date);
     Ok(dates)
@@ -600,5 +568,29 @@ mod tests {
             assert!(FinancialCalendar::Moex.is_business_day(e.notice_date));
             assert!(FinancialCalendar::Moex.is_business_day(e.exercise_date));
         }
+    }
+
+    #[test]
+    fn schedules_past_the_supported_date_range_return_an_error() {
+        let end = NaiveDate::MAX;
+        let start = end - chrono::Duration::days(15);
+        let (freq, roll, dcc) = (
+            Frequency::Monthly,
+            RollConvention::Unadjusted,
+            DayCountConvention::Act365F,
+        );
+        let dated = generate_dated_schedule(
+            start,
+            end,
+            freq,
+            &FinancialCalendar::Crypto,
+            roll,
+            dcc,
+            StubRule::ShortFinal,
+            0,
+        );
+        assert!(matches!(dated, Err(ConventionError::InvalidSchedule(_))));
+        let imm = generate_imm_schedule(start, end, dcc);
+        assert!(matches!(imm, Err(ConventionError::InvalidSchedule(_))));
     }
 }
