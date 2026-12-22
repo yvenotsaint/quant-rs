@@ -2,6 +2,11 @@
 
 All notable changes to `quant-rs` are documented in this file.
 
+## [Unreleased]
+
+### Changed
+- **`quant-math`:** `bisect` and `brent` return `MathError::Domain` when the function gives NaN. They could previously return a number that was not a root.
+
 ## [v0.3.0] — 2026-12-20
 
 ### Added
