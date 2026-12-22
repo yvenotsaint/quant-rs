@@ -4,6 +4,39 @@
 //! and future open-source extraction.
 
 #![forbid(unsafe_code)]
+// CR-RUST-STD lock: zero findings, so production code may never regress. Kept here
+// rather than in Cargo.toml because that table would bind the test targets too.
+#![deny(static_mut_refs, unreachable_pub)]
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::arithmetic_side_effects,
+        clippy::as_conversions,
+        clippy::await_holding_lock,
+        clippy::cognitive_complexity,
+        clippy::else_if_without_else,
+        clippy::expect_used,
+        clippy::float_cmp,
+        clippy::host_endian_bytes,
+        clippy::indexing_slicing,
+        clippy::iter_over_hash_type,
+        clippy::large_futures,
+        clippy::large_stack_arrays,
+        clippy::let_underscore_future,
+        clippy::let_underscore_must_use,
+        clippy::mem_forget,
+        clippy::panic,
+        clippy::shadow_unrelated,
+        clippy::todo,
+        clippy::too_many_arguments,
+        clippy::too_many_lines,
+        clippy::unimplemented,
+        clippy::unreachable,
+        clippy::unwrap_used,
+        clippy::wildcard_enum_match_arm,
+        clippy::wildcard_imports,
+    )
+)]
 
 use thiserror::Error;
 
@@ -19,19 +52,37 @@ pub enum MathError {
     NotSorted,
 }
 
+/// The value at the first or last knot when `x` lies on or beyond it, else `None`.
+fn flat_extrapolation(xs: &[f64], ys: &[f64], x: f64) -> Option<f64> {
+    if x <= *xs.first()? {
+        return ys.first().copied();
+    }
+    if x >= *xs.last()? {
+        return ys.last().copied();
+    }
+    None
+}
+
+/// Index of the segment `[xs[i], xs[i + 1])` that holds `x`.
+fn segment_index(xs: &[f64], x: f64) -> usize {
+    xs.partition_point(|&v| v <= x).saturating_sub(1)
+}
+
+/// The knots `(x0, y0, x1, y1)` at both ends of segment `idx`, or `None` past the last one.
+fn segment(xs: &[f64], ys: &[f64], idx: usize) -> Option<(f64, f64, f64, f64)> {
+    let next = idx.checked_add(1)?;
+    Some((*xs.get(idx)?, *ys.get(idx)?, *xs.get(next)?, *ys.get(next)?))
+}
+
 /// Linear interpolation with flat extrapolation. `xs` must be sorted ascending.
 pub fn linear_interp(xs: &[f64], ys: &[f64], x: f64) -> Result<f64, MathError> {
     if xs.len() != ys.len() || xs.len() < 2 {
         return Err(MathError::TooFewPoints);
     }
-    if x <= xs[0] {
-        return Ok(ys[0]);
+    if let Some(y) = flat_extrapolation(xs, ys, x) {
+        return Ok(y);
     }
-    if x >= *xs.last().unwrap() {
-        return Ok(*ys.last().unwrap());
-    }
-    let idx = xs.partition_point(|&v| v <= x).saturating_sub(1);
-    let (x0, x1, y0, y1) = (xs[idx], xs[idx + 1], ys[idx], ys[idx + 1]);
+    let (x0, y0, x1, y1) = segment(xs, ys, segment_index(xs, x)).ok_or(MathError::NotSorted)?;
     let t = (x - x0) / (x1 - x0);
     Ok(y0 + (y1 - y0) * t)
 }
@@ -51,49 +102,81 @@ pub fn log_linear_interp(xs: &[f64], ys: &[f64], x: f64) -> Result<f64, MathErro
     Ok(log_result.exp())
 }
 
+/// Differences between neighbours: `v[i + 1] - v[i]`.
+fn differences(values: &[f64]) -> Vec<f64> {
+    let next = values.iter().skip(1);
+    values.iter().zip(next).map(|(v0, v1)| v1 - v0).collect()
+}
+
+/// Forward sweep of the natural-spline tridiagonal system: `(mu, z)` for every knot but the last.
+fn spline_forward_sweep(xs: &[f64], widths: &[f64], slopes: &[f64]) -> Vec<(f64, f64)> {
+    let spans = xs.iter().zip(xs.iter().skip(2)).map(|(x0, x2)| x2 - x0);
+    let width_pairs = widths.iter().zip(widths.iter().skip(1));
+    let slope_pairs = slopes.iter().zip(slopes.iter().skip(1));
+
+    let (mut mu, mut z) = (0.0_f64, 0.0_f64);
+    let mut rows = Vec::with_capacity(widths.len());
+    rows.push((mu, z));
+    for ((span, (h_prev, h)), (slope_prev, slope)) in spans.zip(width_pairs).zip(slope_pairs) {
+        let alpha = 3.0 * (slope - slope_prev);
+        let l = 2.0 * span - h_prev * mu;
+        mu = h / l;
+        z = (alpha - h_prev * z) / l;
+        rows.push((mu, z));
+    }
+    rows
+}
+
 /// Natural cubic spline interpolation with flat extrapolation. `xs` must be strictly ascending.
 pub fn cubic_spline_interp(xs: &[f64], ys: &[f64], x: f64) -> Result<f64, MathError> {
-    let n = xs.len();
-    if n != ys.len() || n < 3 {
+    if xs.len() != ys.len() || xs.len() < 3 {
         return Err(MathError::TooFewPoints);
     }
-    if x <= xs[0] {
-        return Ok(ys[0]);
+    if let Some(y) = flat_extrapolation(xs, ys, x) {
+        return Ok(y);
     }
-    if x >= *xs.last().unwrap() {
-        return Ok(*ys.last().unwrap());
+    let widths = differences(xs);
+    if widths.iter().any(|&h| h <= 0.0) {
+        return Err(MathError::NotSorted);
     }
-    let m = n - 1;
-    let mut h = vec![0.0f64; m];
-    let mut alpha = vec![0.0f64; m];
-    for i in 0..m {
-        h[i] = xs[i + 1] - xs[i];
-        if h[i] <= 0.0 {
-            return Err(MathError::NotSorted);
+    let slopes: Vec<f64> = differences(ys)
+        .iter()
+        .zip(&widths)
+        .map(|(dy, h)| dy / h)
+        .collect();
+    let rows = spline_forward_sweep(xs, &widths, &slopes);
+
+    // Back substitution runs from the last segment down to the one that holds `x`.
+    let idx = segment_index(xs, x).min(widths.len().saturating_sub(1));
+    let mut c_next = 0.0_f64;
+    let segments = rows.iter().zip(&widths).zip(&slopes);
+    for (j, (((mu, z), h), slope)) in segments.enumerate().rev() {
+        let c = z - mu * c_next;
+        if j == idx {
+            let (x0, y0, _, _) = segment(xs, ys, idx).ok_or(MathError::NotSorted)?;
+            let b = slope - h * (c_next + 2.0 * c) / 3.0;
+            let d = (c_next - c) / (3.0 * h);
+            let dx = x - x0;
+            return Ok(y0 + b * dx + c * dx * dx + d * dx * dx * dx);
         }
+        c_next = c;
     }
-    for i in 1..m {
-        alpha[i] = 3.0 * ((ys[i + 1] - ys[i]) / h[i] - (ys[i] - ys[i - 1]) / h[i - 1]);
+    Err(MathError::TooFewPoints)
+}
+
+/// Secant slope of segment `idx`, or `None` past the last one.
+fn segment_slope(xs: &[f64], ys: &[f64], idx: usize) -> Option<f64> {
+    let (x0, y0, x1, y1) = segment(xs, ys, idx)?;
+    Some((y1 - y0) / (x1 - x0))
+}
+
+/// Harmonic mean of two neighbouring slopes; zero at a local extremum.
+fn limited_slope(left: f64, right: f64) -> f64 {
+    if left * right <= 0.0 {
+        0.0
+    } else {
+        (2.0 * left * right) / (left + right)
     }
-    let mut l = vec![1.0f64; n];
-    let mut mu = vec![0.0f64; n];
-    let mut z = vec![0.0f64; n];
-    for i in 1..m {
-        l[i] = 2.0 * (xs[i + 1] - xs[i - 1]) - h[i - 1] * mu[i - 1];
-        mu[i] = h[i] / l[i];
-        z[i] = (alpha[i] - h[i - 1] * z[i - 1]) / l[i];
-    }
-    let mut c = vec![0.0f64; n];
-    let mut b = vec![0.0f64; m];
-    let mut d = vec![0.0f64; m];
-    for j in (0..m).rev() {
-        c[j] = z[j] - mu[j] * c[j + 1];
-        b[j] = (ys[j + 1] - ys[j]) / h[j] - h[j] * (c[j + 1] + 2.0 * c[j]) / 3.0;
-        d[j] = (c[j + 1] - c[j]) / (3.0 * h[j]);
-    }
-    let idx = xs.partition_point(|&v| v <= x).saturating_sub(1).min(m - 1);
-    let dx = x - xs[idx];
-    Ok(ys[idx] + b[idx] * dx + c[idx] * dx * dx + d[idx] * dx * dx * dx)
 }
 
 /// Monotone-preserving cubic Hermite interpolation (Fritsch-Carlson) with flat extrapolation.
@@ -105,55 +188,124 @@ pub fn monotone_convex_interp(xs: &[f64], ys: &[f64], x: f64) -> Result<f64, Mat
     if n == 2 {
         return linear_interp(xs, ys, x);
     }
-    if x <= xs[0] {
-        return Ok(ys[0]);
+    if let Some(y) = flat_extrapolation(xs, ys, x) {
+        return Ok(y);
     }
-    if x >= *xs.last().unwrap() {
-        return Ok(*ys.last().unwrap());
-    }
-    let idx = xs.partition_point(|&v| v <= x).saturating_sub(1).min(n - 2);
-    let h = xs[idx + 1] - xs[idx];
+    let idx = segment_index(xs, x).min(n.saturating_sub(2));
+    let (x0, y0, x1, y1) = segment(xs, ys, idx).ok_or(MathError::NotSorted)?;
+    let h = x1 - x0;
     if h <= 0.0 {
         return Err(MathError::NotSorted);
     }
-    let delta_i = (ys[idx + 1] - ys[idx]) / h;
-    let delta_prev = if idx > 0 {
-        (ys[idx] - ys[idx - 1]) / (xs[idx] - xs[idx - 1])
-    } else {
-        delta_i
-    };
-    let delta_next = if idx + 2 < n {
-        (ys[idx + 2] - ys[idx + 1]) / (xs[idx + 2] - xs[idx + 1])
-    } else {
-        delta_i
-    };
-    let d_i = if delta_prev * delta_i <= 0.0 {
-        0.0
-    } else {
-        (2.0 * delta_prev * delta_i) / (delta_prev + delta_i)
-    };
-    let d_ip1 = if delta_i * delta_next <= 0.0 {
-        0.0
-    } else {
-        (2.0 * delta_i * delta_next) / (delta_i + delta_next)
-    };
-    let t = (x - xs[idx]) / h;
+    // The first and last segments have one neighbour, so their own slope stands in.
+    let slope = (y1 - y0) / h;
+    let slope_prev = idx
+        .checked_sub(1)
+        .and_then(|i| segment_slope(xs, ys, i))
+        .unwrap_or(slope);
+    let slope_next = segment_slope(xs, ys, idx.saturating_add(1)).unwrap_or(slope);
+    let d0 = limited_slope(slope_prev, slope);
+    let d1 = limited_slope(slope, slope_next);
+
+    let t = (x - x0) / h;
     let t2 = t * t;
     let t3 = t2 * t;
     let h00 = 2.0 * t3 - 3.0 * t2 + 1.0;
     let h10 = t3 - 2.0 * t2 + t;
     let h01 = -2.0 * t3 + 3.0 * t2;
     let h11 = t3 - t2;
-    Ok(h00 * ys[idx] + h10 * h * d_i + h01 * ys[idx + 1] + h11 * h * d_ip1)
+    Ok(h00 * y0 + h10 * h * d0 + h01 * y1 + h11 * h * d1)
+}
+
+/// Working state of [`brent`]: iterates with their function values, and the last two steps.
+struct BrentState {
+    /// Previous iterate.
+    a: f64,
+    fa: f64,
+    /// Best iterate so far.
+    b: f64,
+    fb: f64,
+    /// Other end of the bracket: `f(c)` and `f(b)` have opposite signs.
+    c: f64,
+    fc: f64,
+    /// Current step.
+    d: f64,
+    /// Step before that.
+    e: f64,
+}
+
+impl BrentState {
+    /// Restores the invariants: `b` and `c` bracket the root and `b` is the better end.
+    fn rebracket(&mut self) {
+        if (self.fb > 0.0 && self.fc > 0.0) || (self.fb < 0.0 && self.fc < 0.0) {
+            self.c = self.a;
+            self.fc = self.fa;
+            self.d = self.b - self.a;
+            self.e = self.d;
+        }
+        if self.fc.abs() < self.fb.abs() {
+            self.a = self.b;
+            self.b = self.c;
+            self.c = self.a;
+            self.fa = self.fb;
+            self.fb = self.fc;
+            self.fc = self.fa;
+        }
+    }
+
+    /// Secant or inverse-quadratic step as `(p, q)`: the step is `p / q` and `p >= 0`.
+    fn interpolated_step(&self, half_width: f64) -> (f64, f64) {
+        let s = self.fb / self.fa;
+        let (p, q) = if (self.a - self.c).abs() < f64::EPSILON {
+            (2.0 * half_width * s, 1.0 - s)
+        } else {
+            let q_r = self.fa / self.fc;
+            let r = self.fb / self.fc;
+            (
+                s * (2.0 * half_width * q_r * (q_r - r) - (self.b - self.a) * (r - 1.0)),
+                (q_r - 1.0) * (r - 1.0) * (s - 1.0),
+            )
+        };
+        (p.abs(), if p > 0.0 { -q } else { q })
+    }
+
+    /// Picks the next step: interpolation while it converges fast enough, else bisection.
+    fn choose_step(&mut self, half_width: f64, step_tol: f64) {
+        if self.e.abs() >= step_tol && self.fa.abs() > self.fb.abs() {
+            let (p, q) = self.interpolated_step(half_width);
+            let min1 = 3.0 * half_width * q - (step_tol * q).abs();
+            let min2 = (self.e * q).abs();
+            if 2.0 * p < min1.min(min2) {
+                self.e = self.d;
+                self.d = p / q;
+                return;
+            }
+        }
+        self.d = half_width;
+        self.e = self.d;
+    }
+
+    /// Moves `b` by the chosen step, or by `step_tol` toward the root if the step is smaller.
+    fn advance(&mut self, half_width: f64, step_tol: f64) {
+        self.a = self.b;
+        self.fa = self.fb;
+        self.b += if self.d.abs() > step_tol {
+            self.d
+        } else if half_width >= 0.0 {
+            step_tol
+        } else {
+            -step_tol
+        };
+    }
 }
 
 /// 1D Brent's method root finder (bracketed superlinear convergence, matching QuantLib `Brent`).
-pub fn brent<F>(f: F, mut a: f64, mut b: f64, tol: f64, max_iter: usize) -> Result<f64, MathError>
+pub fn brent<F>(f: F, a: f64, b: f64, tol: f64, max_iter: usize) -> Result<f64, MathError>
 where
     F: Fn(f64) -> f64,
 {
-    let mut fa = f(a);
-    let mut fb = f(b);
+    let fa = f(a);
+    let fb = f(b);
     if fa.abs() <= tol {
         return Ok(a);
     }
@@ -163,68 +315,28 @@ where
     if fa * fb > 0.0 {
         return Err(MathError::Domain("root not bracketed".into()));
     }
-    let mut c = a;
-    let mut fc = fa;
-    let mut d = b - a;
-    let mut e = d;
+    let step = b - a;
+    let mut state = BrentState {
+        a,
+        fa,
+        b,
+        fb,
+        c: a,
+        fc: fa,
+        d: step,
+        e: step,
+    };
 
     for _ in 0..max_iter {
-        if (fb > 0.0 && fc > 0.0) || (fb < 0.0 && fc < 0.0) {
-            c = a;
-            fc = fa;
-            d = b - a;
-            e = d;
+        state.rebracket();
+        let step_tol = 2.0 * f64::EPSILON * state.b.abs() + 0.5 * tol;
+        let half_width = 0.5 * (state.c - state.b);
+        if half_width.abs() <= step_tol || state.fb.abs() <= tol {
+            return Ok(state.b);
         }
-        if fc.abs() < fb.abs() {
-            a = b;
-            b = c;
-            c = a;
-            fa = fb;
-            fb = fc;
-            fc = fa;
-        }
-        let tol1 = 2.0 * f64::EPSILON * b.abs() + 0.5 * tol;
-        let xm = 0.5 * (c - b);
-        if xm.abs() <= tol1 || fb.abs() <= tol {
-            return Ok(b);
-        }
-        if e.abs() >= tol1 && fa.abs() > fb.abs() {
-            let s = fb / fa;
-            let (mut p, mut q) = if (a - c).abs() < f64::EPSILON {
-                (2.0 * xm * s, 1.0 - s)
-            } else {
-                let q_r = fa / fc;
-                let r = fb / fc;
-                (
-                    s * (2.0 * xm * q_r * (q_r - r) - (b - a) * (r - 1.0)),
-                    (q_r - 1.0) * (r - 1.0) * (s - 1.0),
-                )
-            };
-            if p > 0.0 {
-                q = -q;
-            }
-            p = p.abs();
-            let min1 = 3.0 * xm * q - (tol1 * q).abs();
-            let min2 = (e * q).abs();
-            if 2.0 * p < min1.min(min2) {
-                e = d;
-                d = p / q;
-            } else {
-                d = xm;
-                e = d;
-            }
-        } else {
-            d = xm;
-            e = d;
-        }
-        a = b;
-        fa = fb;
-        if d.abs() > tol1 {
-            b += d;
-        } else {
-            b += if xm >= 0.0 { tol1 } else { -tol1 };
-        }
-        fb = f(b);
+        state.choose_step(half_width, step_tol);
+        state.advance(half_width, step_tol);
+        state.fb = f(state.b);
     }
     Err(MathError::Domain("brent did not converge".into()))
 }
@@ -316,7 +428,10 @@ mod tests {
         for i in 0..100 {
             let x = i as f64 * 4.0 / 99.0;
             let y = cubic_spline_interp(&xs, &ys, x).unwrap();
-            assert!(y >= prev - 1e-10, "not monotone at x={x}: y={y} < prev={prev}");
+            assert!(
+                y >= prev - 1e-10,
+                "not monotone at x={x}: y={y} < prev={prev}"
+            );
             prev = y;
         }
     }
@@ -362,7 +477,10 @@ mod tests {
         for i in 0..1000 {
             let x = i as f64 * 10.0 / 999.0;
             let y = monotone_convex_interp(&xs, &ys, x).unwrap();
-            assert!(y >= prev - 1e-10, "not monotone at x={x}: y={y} < prev={prev}");
+            assert!(
+                y >= prev - 1e-10,
+                "not monotone at x={x}: y={y} < prev={prev}"
+            );
             prev = y;
         }
     }
