@@ -1,0 +1,3 @@
+# Modules that may contain `unsafe` code (CR-061). Every other module forbids it.
+crates/quant-models/src/simd/bs_batch.rs
+crates/quantlib-sys/src/bridge.rs
