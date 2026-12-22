@@ -4,7 +4,9 @@
 //! Curves desk schedules (`curves.coupon_schedule.periods`) should be converted to dated
 //! `(pay_date, amount)` rows by the caller, then passed to [`flows_from_dated_payments`].
 
-use chrono::{Datelike, Duration, NaiveDate};
+use chrono::NaiveDate;
+
+use crate::day_count::add_months;
 
 /// One future cashflow as used by `quant_models::bond_pv_*` (amount in **currency units**).
 #[derive(Debug, Clone, PartialEq)]
@@ -73,8 +75,8 @@ pub fn flows_bullet_from_statics(
         return (vec![], tags);
     }
     let freq = payment_frequency_per_year.max(1);
-    let period_coupon = coupon_rate * face_value / (freq as f64);
-    let months_per_period = (12 / freq).max(1);
+    let period_coupon = coupon_rate * face_value / f64::from(freq);
+    let months_per_period = 12_i32.checked_div(freq).map_or(1, |months| months.max(1));
 
     let mut payment = maturity;
     let mut cfs: Vec<BondFlow> = Vec::new();
@@ -86,12 +88,10 @@ pub fn flows_bullet_from_statics(
                 amount: period_coupon,
             });
         }
-        let y = payment.year();
-        let m = payment.month() as i32 - months_per_period;
-        let (new_y, new_m) = if m <= 0 { (y - 1, m + 12) } else { (y, m) };
-        let max_d = crate::day_count::days_in_month(new_y, new_m as u32);
-        payment = NaiveDate::from_ymd_opt(new_y, new_m as u32, payment.day().min(max_d))
-            .unwrap_or(payment - Duration::days(30));
+        let Some(previous) = add_months(payment, months_per_period.saturating_neg()) else {
+            break;
+        };
+        payment = previous;
     }
 
     let t_mat = year_fraction(as_of, maturity, dcc);

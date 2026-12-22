@@ -13,14 +13,10 @@
       "unreachable_pub": 13
     },
     "pe-conventions": {
-      "clippy::arithmetic_side_effects": 36,
-      "clippy::as_conversions": 38,
-      "clippy::expect_used": 6,
-      "clippy::indexing_slicing": 4,
+      "clippy::arithmetic_side_effects": 5,
+      "clippy::as_conversions": 2,
       "clippy::too_many_arguments": 1,
-      "clippy::too_many_lines": 2,
-      "clippy::unwrap_used": 4,
-      "clippy::wildcard_enum_match_arm": 5
+      "clippy::unwrap_used": 2
     },
     "ql-parity-tests": {
       "clippy::unwrap_used": 1
@@ -119,6 +115,6 @@
   "schema_version": 1,
   "scope": "workspace",
   "standard": "CR-RUST-STD 1.0 (50 LoC CR-003)",
-  "total": 1701,
-  "updated_utc": "2026-12-22T19:49:56Z"
+  "total": 1615,
+  "updated_utc": "2026-12-22T19:55:23Z"
 }

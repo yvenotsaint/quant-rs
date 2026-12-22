@@ -3,6 +3,36 @@
 //! `pricing-engine` and `valuation-core`.
 
 #![forbid(unsafe_code)]
+// CR-RUST-STD lock: these lints have zero findings, so production code may never regress.
+// Not locked yet: arithmetic_side_effects, as_conversions, too_many_arguments, unwrap_used.
+// Kept here because the Cargo.toml table would bind the test targets too.
+#![deny(static_mut_refs, unreachable_pub)]
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::await_holding_lock,
+        clippy::cognitive_complexity,
+        clippy::else_if_without_else,
+        clippy::expect_used,
+        clippy::float_cmp,
+        clippy::host_endian_bytes,
+        clippy::indexing_slicing,
+        clippy::iter_over_hash_type,
+        clippy::large_futures,
+        clippy::large_stack_arrays,
+        clippy::let_underscore_future,
+        clippy::let_underscore_must_use,
+        clippy::mem_forget,
+        clippy::panic,
+        clippy::shadow_unrelated,
+        clippy::todo,
+        clippy::too_many_lines,
+        clippy::unimplemented,
+        clippy::unreachable,
+        clippy::wildcard_enum_match_arm,
+        clippy::wildcard_imports,
+    )
+)]
 
 use thiserror::Error;
 
