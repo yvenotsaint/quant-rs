@@ -718,7 +718,51 @@ impl PricingEngine<BarrierOption> for FdBlackScholesBarrierEngine {
             opt.day_count,
             ctx,
         )?;
-        let s_max = opt.strike.max(spot).max(opt.barrier) * self.s_max_mult;
+        if [spot, opt.strike, opt.barrier]
+            .iter()
+            .any(|level| !level.is_finite() || *level <= 0.0)
+        {
+            return Err(EngineError::Numerical(
+                "barrier option requires spot > 0, strike > 0, barrier > 0".into(),
+            ));
+        }
+        let breached = match opt.barrier_kind {
+            BarrierKind::UpIn | BarrierKind::UpOut => spot >= opt.barrier,
+            BarrierKind::DownIn | BarrierKind::DownOut => spot <= opt.barrier,
+        };
+        if breached && is_knockout(opt) {
+            return Ok(PricingResult::from_npv(0.0));
+        }
+        let npv = self.solve_on_grid(opt, (spot, r, q, sigma, t), breached)?;
+        Ok(PricingResult::from_npv(npv))
+    }
+}
+
+/// The barrier as the scheme reads it: a negative level is a lower barrier.
+fn signed_barrier(opt: &BarrierOption) -> f64 {
+    match opt.barrier_kind {
+        BarrierKind::UpIn | BarrierKind::UpOut => opt.barrier,
+        BarrierKind::DownIn | BarrierKind::DownOut => -opt.barrier,
+    }
+}
+
+fn is_knockout(opt: &BarrierOption) -> bool {
+    matches!(opt.barrier_kind, BarrierKind::UpOut | BarrierKind::DownOut)
+}
+
+impl FdBlackScholesBarrierEngine {
+    /// Finite-difference price for `(spot, r, q, sigma, t)`.
+    ///
+    /// `breached` means the spot is already at or beyond the barrier of a knock-in, which is then
+    /// the vanilla option.
+    fn solve_on_grid(
+        &self,
+        opt: &BarrierOption,
+        (spot, r, q, sigma, t): (f64, f64, f64, f64, f64),
+        breached: bool,
+    ) -> Result<f64, EngineError> {
+        // The scheme takes its upper limit as a multiple of the strike.
+        let s_max_mult = opt.strike.max(spot).max(opt.barrier) * self.s_max_mult / opt.strike;
         let payoff = |s: f64| match opt.kind {
             OptionKind::Call => (s - opt.strike).max(0.0),
             OptionKind::Put => (opt.strike - s).max(0.0),
@@ -729,27 +773,25 @@ impl PricingEngine<BarrierOption> for FdBlackScholesBarrierEngine {
             q,
             sigma,
             t,
-            self.n_time,
             self.n_price,
-            s_max,
+            self.n_time,
+            s_max_mult,
             payoff,
         );
+        let s_max = scheme.s_max;
         let dt = scheme.dt;
         let obs_dates: Vec<f64> = (0..self.n_time).map(|k| k as f64 * dt).collect();
-        let (signed_barrier, is_knockout) = match opt.barrier_kind {
-            BarrierKind::UpOut => (opt.barrier, true),
-            BarrierKind::UpIn => (opt.barrier, false),
-            BarrierKind::DownOut => (-opt.barrier, true),
-            BarrierKind::DownIn => (-opt.barrier, false),
-        };
         let (bc_lo, bc_hi) = match opt.kind {
             OptionKind::Call => (0.0, (s_max - opt.strike).max(0.0)),
             OptionKind::Put => (opt.strike, 0.0),
         };
-        scheme
-            .solve_with_barrier(bc_lo, bc_hi, signed_barrier, &obs_dates, is_knockout)
-            .map_err(|e| EngineError::Numerical(e.to_string()))?;
-        Ok(PricingResult::from_npv(scheme.interpolate(spot)))
+        let solved = if breached {
+            scheme.solve(bc_lo, bc_hi)
+        } else {
+            scheme.solve_with_barrier(bc_lo, bc_hi, signed_barrier(opt), &obs_dates, is_knockout(opt))
+        };
+        solved.map_err(|e| EngineError::Numerical(e.to_string()))?;
+        Ok(scheme.interpolate(spot))
     }
 }
 
