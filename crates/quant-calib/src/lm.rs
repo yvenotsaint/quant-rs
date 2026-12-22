@@ -42,6 +42,63 @@ pub struct LmResult {
     pub converged: bool,
 }
 
+/// Sum of squared residuals.
+fn sum_of_squares(residuals: &[f64]) -> f64 {
+    residuals.iter().map(|ri| ri * ri).sum()
+}
+
+/// Checks the Jacobian's shape and that it is not all zeros.
+fn check_jacobian(jac: &[f64], n_res: usize, n_params: usize) -> Result<(), CalibError> {
+    let expected = n_res.saturating_mul(n_params);
+    if jac.len() != expected {
+        return Err(CalibError::DimensionMismatch {
+            expected,
+            actual: jac.len(),
+        });
+    }
+    if n_params == 0 || jac.iter().all(|&v| v == 0.0) {
+        return Err(CalibError::DegenerateJacobian);
+    }
+    Ok(())
+}
+
+/// The normal equations as `(JᵀJ, Jᵀr)`, with `JᵀJ` stored as rows.
+fn normal_equations(jac: &[f64], r: &[f64], n_params: usize) -> (Vec<Vec<f64>>, Vec<f64>) {
+    let mut jtj = vec![vec![0.0_f64; n_params]; n_params];
+    let mut jtr = vec![0.0_f64; n_params];
+    for (row, ri) in jac.chunks_exact(n_params).zip(r) {
+        for ((jk, jtj_row), jtr_k) in row.iter().zip(&mut jtj).zip(&mut jtr) {
+            *jtr_k += jk * ri;
+            for (entry, jl) in jtj_row.iter_mut().zip(row) {
+                *entry += jk * jl;
+            }
+        }
+    }
+    (jtj, jtr)
+}
+
+/// Marquardt damping: scales up the diagonal, `JᵀJ + λ·diag(JᵀJ)`.
+fn damp_diagonal(jtj: &mut [Vec<f64>], lambda: f64) {
+    for (k, row) in jtj.iter_mut().enumerate() {
+        if let Some(diagonal) = row.get_mut(k) {
+            *diagonal += lambda * diagonal.max(1e-12);
+        }
+    }
+}
+
+/// Solves `(JᵀJ + λ·diag(JᵀJ)) δ = Jᵀ r` for `δ`; `Ok(None)` if the system is singular.
+fn damped_step(
+    jac: &[f64],
+    r: &[f64],
+    n_params: usize,
+    lambda: f64,
+) -> Result<Option<Vec<f64>>, CalibError> {
+    check_jacobian(jac, r.len(), n_params)?;
+    let (mut damped, jtr) = normal_equations(jac, r, n_params);
+    damp_diagonal(&mut damped, lambda);
+    Ok(solve_linear(damped, jtr))
+}
+
 /// Levenberg-Marquardt for general nonlinear least-squares.
 ///
 /// `residuals(x)` returns the vector of residuals `r(x)`.
@@ -64,18 +121,13 @@ where
 
     for iter in 0..config.max_iter {
         let r = residuals(&x);
-        let n_res = r.len();
-        if n_res == 0 {
+        if r.is_empty() {
             return Err(CalibError::Empty);
         }
-
-        let new_cost: f64 = r.iter().map(|ri| ri * ri).sum();
-        cost = new_cost;
-
+        cost = sum_of_squares(&r);
         if !cost.is_finite() {
             return Err(CalibError::NonFinite);
         }
-
         if cost < config.tol_residual {
             return Ok(LmResult {
                 params: x,
@@ -85,61 +137,23 @@ where
             });
         }
 
-        let j = jacobian(&x);
-        let expected_len = n_res * n_params;
-        if j.len() != expected_len {
-            return Err(CalibError::DimensionMismatch {
-                expected: expected_len,
-                actual: j.len(),
-            });
-        }
-        if n_params == 0 || j.iter().all(|&v| v == 0.0) {
-            return Err(CalibError::DegenerateJacobian);
-        }
-
-        // JᵀJ and Jᵀr
-        let mut jtj = vec![0.0_f64; n_params * n_params];
-        let mut jtr = vec![0.0_f64; n_params];
-
-        for i in 0..n_res {
-            for k in 0..n_params {
-                jtr[k] += j[i * n_params + k] * r[i];
-                for l in 0..n_params {
-                    jtj[k * n_params + l] += j[i * n_params + k] * j[i * n_params + l];
-                }
-            }
-        }
-
-        // Damping: (JᵀJ + λ · I)
-        let mut a = jtj.clone();
-        for k in 0..n_params {
-            a[k * n_params + k] += lambda * a[k * n_params + k].max(1e-12);
-        }
-
-        // Solve via Gauss elimination
-        let delta = solve_linear(&a, &jtr, n_params);
-
-        if delta.is_none() {
+        let jac = jacobian(&x);
+        let Some(delta) = damped_step(&jac, &r, n_params, lambda)? else {
             lambda *= config.lambda_up;
             continue;
-        }
-        let delta = delta.unwrap();
+        };
 
-        let x_new: Vec<f64> = x.iter().zip(delta.iter()).map(|(xi, di)| xi - di).collect();
-        let r_new = residuals(&x_new);
-        let new_cost_trial: f64 = r_new.iter().map(|ri| ri * ri).sum();
-
-        if new_cost_trial < cost {
-            let step_norm: f64 = delta.iter().map(|d| d * d).sum::<f64>().sqrt();
-            x = x_new;
-            lambda *= config.lambda_down;
-            lambda = lambda.max(config.min_lambda);
-
-            if step_norm < config.tol_step {
+        let trial: Vec<f64> = x.iter().zip(&delta).map(|(xi, di)| xi - di).collect();
+        let trial_cost = sum_of_squares(&residuals(&trial));
+        if trial_cost < cost {
+            x = trial;
+            lambda = (lambda * config.lambda_down).max(config.min_lambda);
+            if sum_of_squares(&delta).sqrt() < config.tol_step {
+                let iterations = iter.saturating_add(1);
                 return Ok(LmResult {
                     params: x,
-                    cost: new_cost_trial,
-                    iterations: iter + 1,
+                    cost: trial_cost,
+                    iterations,
                     converged: true,
                 });
             }
@@ -161,6 +175,8 @@ where
 /// Returns `Err(CalibError::InvalidInput)` if `eps` is zero or non-finite.
 /// A negative `eps` is a valid backward difference and is allowed; choosing
 /// an `eps` suited to the parameter scale remains the caller's job.
+/// Returns `Err(CalibError::DimensionMismatch)` if `f` returns fewer residuals
+/// at a bumped point than at `x`.
 pub fn finite_diff_jacobian<F>(f: F, x: &[f64], eps: f64) -> Result<Vec<f64>, CalibError>
 where
     F: Fn(&[f64]) -> Vec<f64>,
@@ -168,74 +184,86 @@ where
     if !eps.is_finite() || eps == 0.0 {
         return Err(CalibError::InvalidInput("eps must be finite and non-zero"));
     }
-    let n_params = x.len();
     let r0 = f(x);
     let n_res = r0.len();
-    let mut jac = vec![0.0_f64; n_res * n_params];
+    let mut jac = vec![0.0_f64; n_res.saturating_mul(x.len())];
 
-    for j in 0..n_params {
+    for j in 0..x.len() {
         let mut x_plus = x.to_vec();
-        x_plus[j] += eps;
+        if let Some(bumped) = x_plus.get_mut(j) {
+            *bumped += eps;
+        }
         let r_plus = f(&x_plus);
-        for i in 0..n_res {
-            jac[i * n_params + j] = (r_plus[i] - r0[i]) / eps;
+        if r_plus.len() < n_res {
+            return Err(CalibError::DimensionMismatch {
+                expected: n_res,
+                actual: r_plus.len(),
+            });
+        }
+        let column = jac.iter_mut().skip(j).step_by(x.len());
+        for ((entry, after), before) in column.zip(&r_plus).zip(&r0) {
+            *entry = (after - before) / eps;
         }
     }
 
     Ok(jac)
 }
 
-/// Solve Ax = b via Gauss elimination with partial pivoting.
+/// Solve Ax = b via Gauss elimination with partial pivoting; `rows` holds A by row.
 /// Returns None if the matrix is singular.
-fn solve_linear(a: &[f64], b: &[f64], n: usize) -> Option<Vec<f64>> {
-    let mut aug = a.to_vec();
-    let mut rhs = b.to_vec();
+fn solve_linear(rows: Vec<Vec<f64>>, rhs: Vec<f64>) -> Option<Vec<f64>> {
+    let mut system: Vec<(Vec<f64>, f64)> = rows.into_iter().zip(rhs).collect();
+    for col in 0..system.len() {
+        let pivot_row = largest_pivot(&system, col)?;
+        system.swap(col, pivot_row);
+        eliminate_below(&mut system, col)?;
+    }
+    back_substitute(&system)
+}
 
-    for col in 0..n {
-        // Partial pivoting
-        let mut max_val = aug[col * n + col].abs();
-        let mut max_row = col;
-        for row in (col + 1)..n {
-            let v = aug[row * n + col].abs();
-            if v > max_val {
-                max_val = v;
-                max_row = row;
-            }
-        }
-        if max_val < 1e-20 {
-            return None;
-        }
-        if max_row != col {
-            for j in 0..n {
-                let tmp = aug[col * n + j];
-                aug[col * n + j] = aug[max_row * n + j];
-                aug[max_row * n + j] = tmp;
-            }
-            let tmp = rhs[col];
-            rhs[col] = rhs[max_row];
-            rhs[max_row] = tmp;
-        }
-
-        let pivot = aug[col * n + col];
-        for row in (col + 1)..n {
-            let factor = aug[row * n + col] / pivot;
-            for j in col..n {
-                aug[row * n + j] -= factor * aug[col * n + j];
-            }
-            rhs[row] -= factor * rhs[col];
+/// The row at or below `col` with the largest entry in that column, or `None` if all are ~0.
+fn largest_pivot(system: &[(Vec<f64>, f64)], col: usize) -> Option<usize> {
+    let mut candidates = system.iter().enumerate().skip(col);
+    let (mut max_row, (first, _)) = candidates.next()?;
+    let mut max_val = first.get(col)?.abs();
+    for (row, (coefficients, _)) in candidates {
+        let v = coefficients.get(col)?.abs();
+        if v > max_val {
+            max_val = v;
+            max_row = row;
         }
     }
-
-    // Back substitution
-    let mut x = vec![0.0_f64; n];
-    for i in (0..n).rev() {
-        let mut sum = rhs[i];
-        for j in (i + 1)..n {
-            sum -= aug[i * n + j] * x[j];
-        }
-        x[i] = sum / aug[i * n + i];
+    if max_val < 1e-20 {
+        return None;
     }
+    Some(max_row)
+}
 
+/// Subtracts multiples of row `col` from the rows below it, clearing that column.
+fn eliminate_below(system: &mut [(Vec<f64>, f64)], col: usize) -> Option<()> {
+    let (done, below) = system.split_at_mut_checked(col.checked_add(1)?)?;
+    let (pivot_row, pivot_rhs) = done.last()?;
+    let pivot = pivot_row.get(col)?;
+    for (row, rhs) in below {
+        let factor = row.get(col)? / pivot;
+        for (entry, above) in row.iter_mut().zip(pivot_row).skip(col) {
+            *entry -= factor * above;
+        }
+        *rhs -= factor * pivot_rhs;
+    }
+    Some(())
+}
+
+/// Solves an upper-triangular system from the last row up.
+fn back_substitute(system: &[(Vec<f64>, f64)]) -> Option<Vec<f64>> {
+    let mut x = vec![0.0_f64; system.len()];
+    for (i, (row, rhs)) in system.iter().enumerate().rev() {
+        let mut sum = *rhs;
+        for (coefficient, solved) in row.iter().zip(&x).skip(i.checked_add(1)?) {
+            sum -= coefficient * solved;
+        }
+        *x.get_mut(i)? = sum / row.get(i)?;
+    }
     Some(x)
 }
 
@@ -307,7 +335,10 @@ mod tests {
         );
         assert!(matches!(
             result,
-            Err(CalibError::DimensionMismatch { expected: 2, actual: 1 })
+            Err(CalibError::DimensionMismatch {
+                expected: 2,
+                actual: 1
+            })
         ));
     }
 
@@ -353,10 +384,28 @@ mod tests {
     }
 
     #[test]
+    fn finite_diff_jacobian_rejects_a_shrinking_residual() {
+        let f = |x: &[f64]| {
+            if x[0] > 1.0 {
+                vec![x[0]]
+            } else {
+                vec![x[0], 2.0 * x[0]]
+            }
+        };
+        assert!(matches!(
+            finite_diff_jacobian(f, &[1.0], 0.5),
+            Err(CalibError::DimensionMismatch {
+                expected: 2,
+                actual: 1
+            })
+        ));
+    }
+
+    #[test]
     fn solve_linear_2x2() {
-        let a = vec![2.0, 1.0, 1.0, 3.0];
+        let a = vec![vec![2.0, 1.0], vec![1.0, 3.0]];
         let b = vec![5.0, 7.0];
-        let x = solve_linear(&a, &b, 2).unwrap();
+        let x = solve_linear(a, b).unwrap();
         // Solution: x = [8/5, 9/5] = [1.6, 1.8]
         assert!((x[0] - 1.6).abs() < 1e-10);
         assert!((x[1] - 1.8).abs() < 1e-10);

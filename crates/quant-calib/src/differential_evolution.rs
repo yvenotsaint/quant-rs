@@ -4,8 +4,8 @@
 //! Used for Heston calibration and SSVI surface fitting where
 //! gradient-based methods may get stuck in local minima.
 
-use rand::Rng;
-use rand::SeedableRng;
+use rand::rngs::StdRng;
+use rand::{Rng, SeedableRng};
 
 use crate::CalibError;
 
@@ -60,10 +60,94 @@ fn eval<F: Fn(&[f64]) -> f64>(objective: &F, x: &[f64]) -> f64 {
     }
 }
 
+/// A candidate parameter vector and its objective value.
+struct Member {
+    params: Vec<f64>,
+    fitness: f64,
+}
+
+/// First member with the lowest fitness.
+fn best_member(population: &[Member]) -> Result<&Member, CalibError> {
+    population
+        .iter()
+        .min_by(|m, n| m.fitness.total_cmp(&n.fitness))
+        .ok_or(CalibError::Empty)
+}
+
+/// Last member with the highest fitness.
+fn worst_member(population: &[Member]) -> Result<&Member, CalibError> {
+    population
+        .iter()
+        .max_by(|m, n| m.fitness.total_cmp(&n.fitness))
+        .ok_or(CalibError::Empty)
+}
+
+/// Draws two members that differ from each other and from member `i`.
+fn draw_pair<'p>(
+    population: &'p [Member],
+    i: usize,
+    rng: &mut StdRng,
+) -> Result<(&'p Member, &'p Member), CalibError> {
+    let np = population.len();
+    let (a, b) = loop {
+        let a = rng.gen_range(0..np);
+        let b = rng.gen_range(0..np);
+        if a != i && b != i && a != b {
+            break (a, b);
+        }
+    };
+    population
+        .get(a)
+        .zip(population.get(b))
+        .ok_or(CalibError::Empty)
+}
+
+/// Builds the trial vector that competes with member `i` (mutation and binomial crossover).
+fn build_trial(
+    population: &[Member],
+    i: usize,
+    bounds: &[(f64, f64)],
+    config: &DiffEvolConfig,
+    rng: &mut StdRng,
+) -> Result<Vec<f64>, CalibError> {
+    let (first, second) = draw_pair(population, i, rng)?;
+    let best = best_member(population)?;
+    let current = population.get(i).ok_or(CalibError::Empty)?;
+
+    let j_rand = rng.gen_range(0..bounds.len());
+    let genes = best.params.iter().zip(&first.params).zip(&second.params);
+    let mut trial = Vec::with_capacity(bounds.len());
+    for (j, ((((x_best, xa), xb), x), &(lo, hi))) in
+        genes.zip(&current.params).zip(bounds).enumerate()
+    {
+        if rng.gen::<f64>() < config.crossover_rate || j == j_rand {
+            // `f64::clamp` panics on a reversed or NaN range.
+            if lo > hi || lo.is_nan() || hi.is_nan() {
+                return Err(CalibError::InvalidInput("each bound must satisfy lo <= hi"));
+            }
+            trial.push((x_best + config.f_scale * (xa - xb)).clamp(lo, hi));
+        } else {
+            trial.push(*x);
+        }
+    }
+    Ok(trial)
+}
+
+/// True once the best and worst members agree within `tol` in every dimension.
+fn has_converged(population: &[Member], tol: f64) -> Result<bool, CalibError> {
+    let best = best_member(population)?;
+    let worst = worst_member(population)?;
+    Ok(best
+        .params
+        .iter()
+        .zip(&worst.params)
+        .all(|(b, w)| (b - w).abs() < tol))
+}
+
 /// Minimize `objective` over `bounds` using DE/best/1/bin.
 ///
-/// Returns [`CalibError::InvalidInput`] if `bounds` is empty or the
-/// effective population size would be zero.
+/// Returns [`CalibError::InvalidInput`] if `bounds` is empty or a trial meets a
+/// bound with `lo > hi` or NaN.
 pub fn differential_evolution<F>(
     objective: F,
     bounds: &[(f64, f64)],
@@ -76,15 +160,11 @@ where
     if dim == 0 {
         return Err(CalibError::InvalidInput("bounds must not be empty"));
     }
-    let np = config.population_size.max(dim * 5);
-    if np == 0 {
-        return Err(CalibError::InvalidInput(
-            "population size must be greater than zero",
-        ));
-    }
-    let mut rng = rand::rngs::StdRng::seed_from_u64(config.seed);
+    let np = config.population_size.max(dim.saturating_mul(5));
+    let mut rng = StdRng::seed_from_u64(config.seed);
 
-    let mut pop: Vec<Vec<f64>> = (0..np)
+    // Every member is drawn before the objective runs, one dimension at a time.
+    let draws: Vec<Vec<f64>> = (0..np)
         .map(|_| {
             bounds
                 .iter()
@@ -92,82 +172,35 @@ where
                 .collect()
         })
         .collect();
+    let mut population: Vec<Member> = draws
+        .into_iter()
+        .map(|params| Member {
+            fitness: eval(&objective, &params),
+            params,
+        })
+        .collect();
 
-    let mut fitness: Vec<f64> = pop.iter().map(|x| eval(&objective, x)).collect();
-
-    let mut generations = 0usize;
+    let mut generations = 0_usize;
     let mut converged = false;
-
-    for _gen in 0..config.max_generations {
+    while generations < config.max_generations && !converged {
         for i in 0..np {
-            let (a, b) = loop {
-                let a = rng.gen_range(0..np);
-                let b = rng.gen_range(0..np);
-                if a != i && b != i && a != b {
-                    break (a, b);
-                }
-            };
-
-            let best_idx = fitness
-                .iter()
-                .enumerate()
-                .min_by(|(_, a), (_, b)| a.total_cmp(b))
-                .map(|(idx, _)| idx)
-                .unwrap_or(0);
-
-            let mut trial = Vec::with_capacity(dim);
-            let j_rand = rng.gen_range(0..dim);
-            for j in 0..dim {
-                if rng.gen::<f64>() < config.crossover_rate || j == j_rand {
-                    let val = pop[best_idx][j] + config.f_scale * (pop[a][j] - pop[b][j]);
-                    trial.push(val.clamp(bounds[j].0, bounds[j].1));
-                } else {
-                    trial.push(pop[i][j]);
-                }
-            }
-
-            let trial_fitness = eval(&objective, &trial);
-            if trial_fitness <= fitness[i] {
-                pop[i] = trial;
-                fitness[i] = trial_fitness;
+            let params = build_trial(&population, i, bounds, &config, &mut rng)?;
+            let fitness = eval(&objective, &params);
+            if let Some(member) = population.get_mut(i).filter(|m| fitness <= m.fitness) {
+                *member = Member { params, fitness };
             }
         }
-
-        generations += 1;
-
-        let best_idx = fitness
-            .iter()
-            .enumerate()
-            .min_by(|(_, a), (_, b)| a.total_cmp(b))
-            .map(|(idx, _)| idx)
-            .unwrap_or(0);
-        let worst_idx = fitness
-            .iter()
-            .enumerate()
-            .max_by(|(_, a), (_, b)| a.total_cmp(b))
-            .map(|(idx, _)| idx)
-            .unwrap_or(0);
-
-        let spread_ok =
-            (0..dim).all(|j| (pop[best_idx][j] - pop[worst_idx][j]).abs() < config.tol);
-        if spread_ok {
-            converged = true;
-            break;
-        }
+        generations = generations.saturating_add(1);
+        converged = has_converged(&population, config.tol)?;
     }
 
-    let best_idx = fitness
-        .iter()
-        .enumerate()
-        .min_by(|(_, a), (_, b)| a.total_cmp(b))
-        .map(|(idx, _)| idx)
-        .unwrap_or(0);
-    if !fitness[best_idx].is_finite() {
+    let best = best_member(&population)?;
+    if !best.fitness.is_finite() {
         return Err(CalibError::NonFinite);
     }
     Ok(DeResult {
-        params: pop[best_idx].clone(),
-        fitness: fitness[best_idx],
+        params: best.params.clone(),
+        fitness: best.fitness,
         generations,
         converged,
     })
@@ -243,6 +276,17 @@ mod tests {
     }
 
     #[test]
+    fn reversed_or_nan_bounds_return_error() {
+        for bounds in [[(1.0, -1.0)], [(f64::NAN, 1.0)], [(0.0, f64::NAN)]] {
+            let result = differential_evolution(|x| x[0], &bounds, DiffEvolConfig::default());
+            assert!(
+                matches!(result, Err(CalibError::InvalidInput(_))),
+                "{bounds:?}"
+            );
+        }
+    }
+
+    #[test]
     fn nan_objective_never_panics_and_is_rejected() {
         let config = DiffEvolConfig {
             population_size: 30,
@@ -267,7 +311,10 @@ mod tests {
             result.fitness.is_finite(),
             "NaN candidates must not be selected as best"
         );
-        assert!(result.params[0] <= 4.0, "best must lie in the finite region");
+        assert!(
+            result.params[0] <= 4.0,
+            "best must lie in the finite region"
+        );
         assert!(result.generations >= 1);
     }
 
@@ -286,7 +333,13 @@ mod tests {
     #[test]
     fn infinite_objective_treated_like_nan() {
         let result = differential_evolution(
-            |x| if x[0] < 0.0 { f64::NEG_INFINITY } else { x[0] * x[0] },
+            |x| {
+                if x[0] < 0.0 {
+                    f64::NEG_INFINITY
+                } else {
+                    x[0] * x[0]
+                }
+            },
             &[(-1.0, 1.0)],
             DiffEvolConfig {
                 population_size: 20,
