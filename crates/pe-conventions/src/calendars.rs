@@ -1,9 +1,10 @@
 //! Financial holiday calendars (MOEX, USNY, GBLO, TARGET2) and roll conventions.
 
-use chrono::{Datelike, Duration, NaiveDate, Weekday};
+use chrono::{Datelike, Days, Duration, NaiveDate, Weekday};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::fmt;
+use std::num::Saturating;
 use std::str::FromStr;
 
 use crate::ConventionError;
@@ -51,7 +52,9 @@ impl FinancialCalendar {
             "CHZU" | "SIX" | "CHF" | "CH" | "ZURICH" => Ok(Self::Chzu),
             "WEEKENDS" | "WEEKENDSONLY" | "NONE" | "CALENDAR" => Ok(Self::WeekendsOnly),
             "CRYPTO" | "24X7" | "247" => Ok(Self::Crypto),
-            _ => Err(ConventionError::UnsupportedCalendar(code.trim().to_string())),
+            _ => Err(ConventionError::UnsupportedCalendar(
+                code.trim().to_string(),
+            )),
         }
     }
 
@@ -148,10 +151,7 @@ impl HolidayCalendar for FinancialCalendar {
 
     #[inline]
     fn is_weekend(&self, date: NaiveDate) -> bool {
-        match self {
-            Self::Crypto => false,
-            _ => matches!(date.weekday(), Weekday::Sat | Weekday::Sun),
-        }
+        *self != Self::Crypto && matches!(date.weekday(), Weekday::Sat | Weekday::Sun)
     }
 }
 
@@ -229,6 +229,25 @@ impl HolidayCalendar for CustomCalendar {
     }
 }
 
+/// First business day on or after `date`.
+fn next_business_day<C: HolidayCalendar + ?Sized>(mut date: NaiveDate, calendar: &C) -> NaiveDate {
+    while !calendar.is_business_day(date) {
+        date += Duration::days(1);
+    }
+    date
+}
+
+/// Last business day on or before `date`.
+fn previous_business_day<C: HolidayCalendar + ?Sized>(
+    mut date: NaiveDate,
+    calendar: &C,
+) -> NaiveDate {
+    while !calendar.is_business_day(date) {
+        date -= Duration::days(1);
+    }
+    date
+}
+
 /// Adjust `date` according to `roll` and `calendar`.
 pub fn adjust_date<C: HolidayCalendar + ?Sized>(
     date: NaiveDate,
@@ -237,45 +256,23 @@ pub fn adjust_date<C: HolidayCalendar + ?Sized>(
 ) -> NaiveDate {
     match roll {
         RollConvention::Unadjusted => date,
-        RollConvention::Following => {
-            let mut d = date;
-            while !calendar.is_business_day(d) {
-                d += Duration::days(1);
-            }
-            d
-        }
-        RollConvention::Preceding => {
-            let mut d = date;
-            while !calendar.is_business_day(d) {
-                d -= Duration::days(1);
-            }
-            d
-        }
+        RollConvention::Following => next_business_day(date, calendar),
+        RollConvention::Preceding => previous_business_day(date, calendar),
         RollConvention::ModifiedFollowing => {
-            let mut d = date;
-            while !calendar.is_business_day(d) {
-                d += Duration::days(1);
+            let following = next_business_day(date, calendar);
+            if following.month() == date.month() {
+                following
+            } else {
+                previous_business_day(date, calendar)
             }
-            if d.month() != date.month() {
-                d = date;
-                while !calendar.is_business_day(d) {
-                    d -= Duration::days(1);
-                }
-            }
-            d
         }
         RollConvention::ModifiedPreceding => {
-            let mut d = date;
-            while !calendar.is_business_day(d) {
-                d -= Duration::days(1);
+            let preceding = previous_business_day(date, calendar);
+            if preceding.month() == date.month() {
+                preceding
+            } else {
+                next_business_day(date, calendar)
             }
-            if d.month() != date.month() {
-                d = date;
-                while !calendar.is_business_day(d) {
-                    d += Duration::days(1);
-                }
-            }
-            d
         }
         RollConvention::EndOfMonth => {
             let max_day = crate::day_count::days_in_month(date.year(), date.month());
@@ -295,12 +292,12 @@ pub fn shift_business_days<C: HolidayCalendar + ?Sized>(
         return adjust_date(date, RollConvention::Following, calendar);
     }
     let step = if n > 0 { 1 } else { -1 };
-    let mut rem = n.abs();
+    let mut rem = n.unsigned_abs();
     let mut d = date;
     while rem > 0 {
         d += Duration::days(step);
         if calendar.is_business_day(d) {
-            rem -= 1;
+            rem = rem.saturating_sub(1);
         }
     }
     d
@@ -314,55 +311,74 @@ pub fn moex_t_plus_1_settlement(trade_date: NaiveDate) -> NaiveDate {
 
 /// Generic T+N settlement helper for any calendar.
 #[inline]
-pub fn settlement_date(trade_date: NaiveDate, t_plus: u32, calendar: FinancialCalendar) -> NaiveDate {
+pub fn settlement_date(
+    trade_date: NaiveDate,
+    t_plus: u32,
+    calendar: FinancialCalendar,
+) -> NaiveDate {
     shift_business_days(trade_date, t_plus as i32, &calendar)
 }
 
 // ── Holiday generators ──────────────────────────────────────────────────────
 
-fn observe_us_weekend(date: NaiveDate) -> NaiveDate {
+// Every rule returns `None` for a date the calendar cannot represent, which matches no date.
+
+/// A US holiday on Saturday is observed on Friday, and one on Sunday on Monday.
+fn observed_us(year: i32, month: u32, day: u32) -> Option<NaiveDate> {
+    let date = NaiveDate::from_ymd_opt(year, month, day)?;
     match date.weekday() {
-        Weekday::Sat => date - Duration::days(1),
-        Weekday::Sun => date + Duration::days(1),
-        _ => date,
+        Weekday::Sat => date.pred_opt(),
+        Weekday::Sun => date.succ_opt(),
+        Weekday::Mon | Weekday::Tue | Weekday::Wed | Weekday::Thu | Weekday::Fri => Some(date),
     }
 }
 
-fn nth_weekday_of_month(year: i32, month: u32, weekday: Weekday, n: u32) -> NaiveDate {
-    let first = NaiveDate::from_ymd_opt(year, month, 1).unwrap();
-    let offset = (7 + weekday.num_days_from_monday() as i32
-        - first.weekday().num_days_from_monday() as i32)
-        % 7;
-    let day = 1 + offset as u32 + (n - 1) * 7;
-    NaiveDate::from_ymd_opt(year, month, day).unwrap()
+fn nth_weekday_of_month(year: i32, month: u32, weekday: Weekday, n: u8) -> Option<NaiveDate> {
+    NaiveDate::from_weekday_of_month_opt(year, month, weekday, n)
 }
 
-fn last_weekday_of_month(year: i32, month: u32, weekday: Weekday) -> NaiveDate {
-    let max_d = crate::day_count::days_in_month(year, month);
-    let last = NaiveDate::from_ymd_opt(year, month, max_d).unwrap();
-    let diff = (7 + last.weekday().num_days_from_monday() as i32
-        - weekday.num_days_from_monday() as i32)
-        % 7;
-    last - Duration::days(diff as i64)
+fn last_weekday_of_month(year: i32, month: u32, weekday: Weekday) -> Option<NaiveDate> {
+    nth_weekday_of_month(year, month, weekday, 5)
+        .or_else(|| nth_weekday_of_month(year, month, weekday, 4))
+}
+
+fn good_friday(year: i32) -> Option<NaiveDate> {
+    easter(year)?.checked_sub_days(Days::new(2))
+}
+
+fn easter_monday(year: i32) -> Option<NaiveDate> {
+    easter(year)?.succ_opt()
 }
 
 /// Gregorian Easter Sunday (Meeus/Jones/Butcher algorithm).
+///
+/// # Panics
+///
+/// Panics if `year` is outside the range `NaiveDate` supports.
 pub fn easter_sunday(year: i32) -> NaiveDate {
-    let a = year % 19;
-    let b = year / 100;
-    let c = year % 100;
-    let d = b / 4;
-    let e = b % 4;
-    let f = (b + 8) / 25;
-    let g = (b - f + 1) / 3;
-    let h = (19 * a + b - d - g + 15) % 30;
-    let i = c / 4;
-    let k = c % 4;
-    let l = (32 + 2 * e + 2 * i - h - k) % 7;
-    let m = (a + 11 * h + 22 * l) / 451;
-    let month = (h + l - 7 * m + 114) / 31;
-    let day = ((h + l - 7 * m + 114) % 31) + 1;
-    NaiveDate::from_ymd_opt(year, month as u32, day as u32).unwrap()
+    easter(year).unwrap()
+}
+
+fn easter(year: i32) -> Option<NaiveDate> {
+    let golden = Saturating(year % 19);
+    let century = Saturating(year / 100);
+    let [b, c] = [year / 100, year % 100];
+    let (leap_century, century_rest) = (Saturating(b / 4), Saturating(b % 4));
+    let (leap_year, year_rest) = (Saturating(c / 4), Saturating(c % 4));
+
+    let f = (century + Saturating(8)).0 / 25;
+    let g = Saturating((century - Saturating(f) + Saturating(1)).0 / 3);
+    let h = (Saturating(19) * golden + century - leap_century - g + Saturating(15)).0 % 30;
+    let h = Saturating(h);
+    let two = Saturating(2);
+    let l = (Saturating(32) + two * century_rest + two * leap_year - h - year_rest).0 % 7;
+    let l = Saturating(l);
+    let m = (golden + Saturating(11) * h + Saturating(22) * l).0 / 451;
+
+    let position = (h + l - Saturating(7) * Saturating(m) + Saturating(114)).0;
+    let month = u32::try_from(position / 31).ok()?;
+    let day = u32::try_from(position % 31).ok()?.checked_add(1)?;
+    NaiveDate::from_ymd_opt(year, month, day)
 }
 
 fn is_moex_holiday(date: NaiveDate) -> bool {
@@ -383,113 +399,86 @@ fn is_cnbe_holiday(date: NaiveDate) -> bool {
 
 fn is_target2_holiday(date: NaiveDate) -> bool {
     let y = date.year();
-    let (m, d) = (date.month(), date.day());
-    if matches!((m, d), (1, 1) | (5, 1) | (12, 25) | (12, 26)) {
-        return true;
-    }
-    let easter = easter_sunday(y);
-    date == easter - Duration::days(2) || date == easter + Duration::days(1)
+    matches!(
+        (date.month(), date.day()),
+        (1, 1) | (5, 1) | (12, 25) | (12, 26)
+    ) || [good_friday(y), easter_monday(y)].contains(&Some(date))
+}
+
+/// Holidays that the USNY and NYSE calendars share.
+fn is_us_common_holiday(date: NaiveDate) -> bool {
+    let y = date.year();
+    [
+        // New Year's Day falls on December 31 when January 1 of the next year is a Saturday.
+        y.checked_add(1).and_then(|next| observed_us(next, 1, 1)),
+        observed_us(y, 1, 1),
+        nth_weekday_of_month(y, 1, Weekday::Mon, 3), // Martin Luther King Jr. Day
+        nth_weekday_of_month(y, 2, Weekday::Mon, 3), // Presidents' Day
+        last_weekday_of_month(y, 5, Weekday::Mon),   // Memorial Day
+        observed_us(y, 6, 19).filter(|_| y >= 2021), // Juneteenth
+        observed_us(y, 7, 4),
+        nth_weekday_of_month(y, 9, Weekday::Mon, 1), // Labor Day
+        nth_weekday_of_month(y, 11, Weekday::Thu, 4), // Thanksgiving
+        observed_us(y, 12, 25),
+    ]
+    .contains(&Some(date))
 }
 
 fn is_usny_holiday(date: NaiveDate) -> bool {
     let y = date.year();
-    // Check New Year's observed on Dec 31 when Jan 1 of y+1 is Saturday.
-    let ny_next = observe_us_weekend(NaiveDate::from_ymd_opt(y + 1, 1, 1).unwrap());
-    if date == ny_next {
-        return true;
-    }
-    let ny = observe_us_weekend(NaiveDate::from_ymd_opt(y, 1, 1).unwrap());
-    let mlk = nth_weekday_of_month(y, 1, Weekday::Mon, 3);
-    let pres = nth_weekday_of_month(y, 2, Weekday::Mon, 3);
-    let memorial = last_weekday_of_month(y, 5, Weekday::Mon);
-    let juneteenth = (y >= 2021).then(|| observe_us_weekend(NaiveDate::from_ymd_opt(y, 6, 19).unwrap()));
-    let july4 = observe_us_weekend(NaiveDate::from_ymd_opt(y, 7, 4).unwrap());
-    let labor = nth_weekday_of_month(y, 9, Weekday::Mon, 1);
     let columbus = nth_weekday_of_month(y, 10, Weekday::Mon, 2);
-    let veterans = observe_us_weekend(NaiveDate::from_ymd_opt(y, 11, 11).unwrap());
-    let thanksgiving = nth_weekday_of_month(y, 11, Weekday::Thu, 4);
-    let christmas = observe_us_weekend(NaiveDate::from_ymd_opt(y, 12, 25).unwrap());
-
-    date == ny
-        || date == mlk
-        || date == pres
-        || date == memorial
-        || juneteenth == Some(date)
-        || date == july4
-        || date == labor
-        || date == columbus
-        || date == veterans
-        || date == thanksgiving
-        || date == christmas
+    let veterans = observed_us(y, 11, 11);
+    is_us_common_holiday(date) || [columbus, veterans].contains(&Some(date))
 }
 
 fn is_nyse_holiday(date: NaiveDate) -> bool {
-    let y = date.year();
-    let ny_next = observe_us_weekend(NaiveDate::from_ymd_opt(y + 1, 1, 1).unwrap());
-    if date == ny_next {
-        return true;
-    }
-    let ny = observe_us_weekend(NaiveDate::from_ymd_opt(y, 1, 1).unwrap());
-    let mlk = nth_weekday_of_month(y, 1, Weekday::Mon, 3);
-    let pres = nth_weekday_of_month(y, 2, Weekday::Mon, 3);
-    let good_friday = easter_sunday(y) - Duration::days(2);
-    let memorial = last_weekday_of_month(y, 5, Weekday::Mon);
-    let juneteenth = (y >= 2021).then(|| observe_us_weekend(NaiveDate::from_ymd_opt(y, 6, 19).unwrap()));
-    let july4 = observe_us_weekend(NaiveDate::from_ymd_opt(y, 7, 4).unwrap());
-    let labor = nth_weekday_of_month(y, 9, Weekday::Mon, 1);
-    let thanksgiving = nth_weekday_of_month(y, 11, Weekday::Thu, 4);
-    let christmas = observe_us_weekend(NaiveDate::from_ymd_opt(y, 12, 25).unwrap());
+    is_us_common_holiday(date) || good_friday(date.year()) == Some(date)
+}
 
-    date == ny
-        || date == mlk
-        || date == pres
-        || date == good_friday
-        || date == memorial
-        || juneteenth == Some(date)
-        || date == july4
-        || date == labor
-        || date == thanksgiving
-        || date == christmas
+/// UK bank holidays that fall on a weekend move to the next free weekday.
+fn is_gblo_fixed_holiday(date: NaiveDate) -> bool {
+    let weekday_of =
+        |month, day| NaiveDate::from_ymd_opt(date.year(), month, day).map(|d| d.weekday());
+    let new_year = match weekday_of(1, 1) {
+        Some(Weekday::Sat) => 3,
+        Some(Weekday::Sun) => 2,
+        _ => 1,
+    };
+    let (christmas, boxing) = match weekday_of(12, 25) {
+        Some(Weekday::Sat) => (27, 28),
+        Some(Weekday::Sun) => (27, 26),
+        Some(Weekday::Fri) => (25, 28),
+        _ => (25, 26),
+    };
+    match date.month() {
+        1 => date.day() == new_year,
+        12 => date.day() == christmas || date.day() == boxing,
+        _ => false,
+    }
 }
 
 fn is_gblo_holiday(date: NaiveDate) -> bool {
     let y = date.year();
-    let ny_raw = NaiveDate::from_ymd_opt(y, 1, 1).unwrap();
-    let ny = match ny_raw.weekday() {
-        Weekday::Sat => NaiveDate::from_ymd_opt(y, 1, 3).unwrap(),
-        Weekday::Sun => NaiveDate::from_ymd_opt(y, 1, 2).unwrap(),
-        _ => ny_raw,
-    };
-    let easter = easter_sunday(y);
-    let good_friday = easter - Duration::days(2);
-    let easter_monday = easter + Duration::days(1);
-    let early_may = nth_weekday_of_month(y, 5, Weekday::Mon, 1);
-    let spring = last_weekday_of_month(y, 5, Weekday::Mon);
-    let summer = last_weekday_of_month(y, 8, Weekday::Mon);
+    is_gblo_fixed_holiday(date)
+        || [
+            good_friday(y),
+            easter_monday(y),
+            nth_weekday_of_month(y, 5, Weekday::Mon, 1),
+            last_weekday_of_month(y, 5, Weekday::Mon),
+            last_weekday_of_month(y, 8, Weekday::Mon),
+        ]
+        .contains(&Some(date))
+}
 
-    let xmas = NaiveDate::from_ymd_opt(y, 12, 25).unwrap();
-    let boxing = NaiveDate::from_ymd_opt(y, 12, 26).unwrap();
-    let (xmas_obs, boxing_obs) = match xmas.weekday() {
-        Weekday::Sat => (
-            NaiveDate::from_ymd_opt(y, 12, 27).unwrap(),
-            NaiveDate::from_ymd_opt(y, 12, 28).unwrap(),
-        ),
-        Weekday::Sun => (
-            NaiveDate::from_ymd_opt(y, 12, 27).unwrap(),
-            boxing,
-        ),
-        Weekday::Fri => (xmas, NaiveDate::from_ymd_opt(y, 12, 28).unwrap()),
-        _ => (xmas, boxing),
-    };
-
-    date == ny
-        || date == good_friday
-        || date == easter_monday
-        || date == early_may
-        || date == spring
-        || date == summer
-        || date == xmas_obs
-        || date == boxing_obs
+fn is_chzu_holiday(date: NaiveDate) -> bool {
+    let y = date.year();
+    let after_easter = |days| easter(y)?.checked_add_days(Days::new(days));
+    let ascension = after_easter(39);
+    let whit_monday = after_easter(50);
+    matches!(
+        (date.month(), date.day()),
+        (1, 1) | (1, 2) | (5, 1) | (8, 1) | (12, 25) | (12, 26)
+    ) || [good_friday(y), easter_monday(y), ascension, whit_monday].contains(&Some(date))
 }
 
 #[cfg(test)]
@@ -515,22 +504,6 @@ mod moex_fx_calendar_tests {
         let open_day = NaiveDate::from_ymd_opt(2026, 12, 10).unwrap();
         assert!(joint.is_business_day(open_day));
     }
-}
-
-fn is_chzu_holiday(date: NaiveDate) -> bool {
-    let y = date.year();
-    let easter = easter_sunday(y);
-    let good_friday = easter - Duration::days(2);
-    let easter_monday = easter + Duration::days(1);
-    let ascension = easter + Duration::days(39);
-    let whit_monday = easter + Duration::days(50);
-    matches!(
-        (date.month(), date.day()),
-        (1, 1) | (1, 2) | (5, 1) | (8, 1) | (12, 25) | (12, 26)
-    ) || date == good_friday
-        || date == easter_monday
-        || date == ascension
-        || date == whit_monday
 }
 
 #[cfg(test)]
@@ -593,7 +566,11 @@ mod tests {
             d(2026, 6, 1)
         );
         assert_eq!(
-            adjust_date(dt, RollConvention::ModifiedFollowing, &FinancialCalendar::Target2),
+            adjust_date(
+                dt,
+                RollConvention::ModifiedFollowing,
+                &FinancialCalendar::Target2
+            ),
             d(2026, 5, 29)
         );
         // 2026-08-01 is Saturday; Preceding crosses into July (2026-07-31 Fri),
@@ -604,7 +581,11 @@ mod tests {
             d(2026, 7, 31)
         );
         assert_eq!(
-            adjust_date(aug1, RollConvention::ModifiedPreceding, &FinancialCalendar::Target2),
+            adjust_date(
+                aug1,
+                RollConvention::ModifiedPreceding,
+                &FinancialCalendar::Target2
+            ),
             d(2026, 8, 3)
         );
     }
