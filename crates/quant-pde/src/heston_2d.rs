@@ -5,7 +5,8 @@
 //! Cross-derivative is handled explicitly; Rannacher smoothing
 //! is applied at t=0 for non-smooth payoff.
 
-use crate::thomas_solve;
+use crate::grid::{count_to_f64, neighbours, node_below, node_numbers};
+use crate::tridiagonal::TridiagonalSystem;
 use crate::PdeError;
 
 #[derive(Debug, Clone, Copy)]
@@ -42,191 +43,215 @@ impl Default for HestonGrid {
     }
 }
 
+/// Price a European call on the Heston grid.
+///
+/// # Errors
+///
+/// [`PdeError::TooSmall`] if the grid has no interior nodes, [`PdeError::Singular`] if a grid line
+/// cannot be solved, and [`PdeError::InvalidParam`] if the inputs lead to a NaN price.
 pub fn heston_call_pde(params: HestonPdeParams, grid: &HestonGrid) -> Result<f64, PdeError> {
-    let n_s = grid.n_spot;
-    let n_v = grid.n_var;
-    let n_t = grid.n_time;
+    let (n_s, n_v) = (grid.n_spot, grid.n_var);
+    if n_s == 0 || n_v == 0 {
+        return Err(PdeError::TooSmall);
+    }
     let s_max = grid.s_max_mult * params.strike;
     let v_max = grid.v_max_mult * params.theta.max(params.v0);
-    let ds = s_max / n_s as f64;
-    let dv = v_max / n_v as f64;
-    let dt = params.expiry / n_t as f64;
-    let r = params.rate;
-    let sigma2_v = params.sigma_v * params.sigma_v;
-    let rho = params.rho;
+    let step = HestonStep {
+        params,
+        ds: s_max / count_to_f64(n_s),
+        dv: v_max / count_to_f64(n_v),
+        dt: params.expiry / count_to_f64(grid.n_time),
+    };
 
-    let mut v: Vec<Vec<f64>> = (0..=n_s)
-        .map(|i| {
-            let s = i as f64 * ds;
-            (0..=n_v).map(|_| (s - params.strike).max(0.0)).collect()
-        })
+    // One row per variance node, each holding the values over spot.
+    let payoff: Vec<f64> = node_numbers(0.0)
+        .take(n_s.saturating_add(1))
+        .map(|i| (i * step.ds - params.strike).max(0.0))
         .collect();
+    let mut v = vec![payoff; n_v.saturating_add(1)];
 
-    for step in 0..n_t {
-        // Douglas ADI requires theta = 1.0 for unconditional stability with nonzero Heston correlation rho
-        let theta_cn = 1.0;
-        let tau = (step + 1) as f64 * dt;
-        let v_old = v.clone();
+    for steps_taken in node_numbers(1.0).take(grid.n_time) {
+        let tau = steps_taken * step.dt;
+        // Time-dependent Dirichlet boundary at s_max; the value at s = 0 is zero.
+        let upper_s_bc = (s_max - params.strike * (-params.rate * tau).exp()).max(0.0);
+        let stage = step.solve_spot_lines(&v, upper_s_bc)?;
+        v = step.solve_variance_lines(stage, n_s, n_v, upper_s_bc)?;
+    }
 
-        // Update time-dependent Dirichlet S boundaries
-        let upper_s_bc = (s_max - params.strike * (-r * tau).exp()).max(0.0);
-        for j in 0..=n_v {
-            v[0][j] = 0.0;
-            v[n_s][j] = upper_s_bc;
-        }
+    let price = step.interpolate(&v, n_s, n_v)?;
+    if price.is_nan() {
+        return Err(PdeError::InvalidParam("price is NaN".into()));
+    }
+    Ok(price)
+}
 
-        // Precompute explicit A_0 (mixed), A_1 (S - 0.5*r), A_2 (V - 0.5*r) on v_old
-        let mut a1_old = vec![vec![0.0; n_v + 1]; n_s + 1];
-        let mut a2_old = vec![vec![0.0; n_v + 1]; n_s + 1];
-        let mut y0 = v_old.clone();
+/// A spot line after the first ADI stage: `(Y_1, A_2 V^n)` at each interior node.
+type StageLine = Vec<(f64, f64)>;
 
-        for i in 1..n_s {
-            let s = i as f64 * ds;
-            for j in 1..n_v {
-                let vj = j as f64 * dv;
-                let sqrt_vj = vj.max(0.0).sqrt();
+/// Constants of one Douglas ADI step.
+///
+/// The implicit weight is 1, as unconditional stability with nonzero correlation requires.
+struct HestonStep {
+    params: HestonPdeParams,
+    ds: f64,
+    dv: f64,
+    dt: f64,
+}
 
-                let alpha_s = 0.5 * vj * s * s / (ds * ds);
-                let drift_s = r * s;
-                let (s_lo_c, s_mid_c, s_hi_c) = if alpha_s >= 0.5 * drift_s.abs() / ds {
-                    let beta_s = 0.5 * drift_s / ds;
-                    (alpha_s - beta_s, -2.0 * alpha_s, alpha_s + beta_s)
-                } else if drift_s >= 0.0 {
-                    (alpha_s, -2.0 * alpha_s - drift_s / ds, alpha_s + drift_s / ds)
-                } else {
-                    (alpha_s - drift_s / ds, -2.0 * alpha_s + drift_s / ds, alpha_s)
-                };
-                let l_s = s_lo_c * v_old[i - 1][j]
-                    + s_mid_c * v_old[i][j]
-                    + s_hi_c * v_old[i + 1][j]
-                    - 0.5 * r * v_old[i][j];
-
-                let alpha_v = 0.5 * sigma2_v * vj / (dv * dv);
-                let drift_v = params.kappa * (params.theta - vj.max(0.0));
-                // Upwind advection in v for strict M-matrix stability at all Peclet numbers
-                let (v_lo_c, v_mid_c, v_hi_c) = if drift_v >= 0.0 {
-                    (alpha_v, -2.0 * alpha_v - drift_v / dv, alpha_v + drift_v / dv)
-                } else {
-                    (alpha_v - drift_v / dv, -2.0 * alpha_v + drift_v / dv, alpha_v)
-                };
-                let l_v = v_lo_c * v_old[i][j - 1]
-                    + v_mid_c * v_old[i][j]
-                    + v_hi_c * v_old[i][j + 1]
-                    - 0.5 * r * v_old[i][j];
-
-                let cross = rho * params.sigma_v * s * sqrt_vj / (4.0 * ds * dv)
-                    * (v_old[i + 1][j + 1] - v_old[i + 1][j - 1] - v_old[i - 1][j + 1]
-                        + v_old[i - 1][j - 1]);
-
-                a1_old[i][j] = l_s;
-                a2_old[i][j] = l_v;
-                y0[i][j] = v_old[i][j] + dt * (l_s + l_v + cross);
-            }
-        }
-
-        // Douglas ADI Step 1: (I - theta*dt*A_1) Y_1 = Y_0 - theta*dt*A_1 V^n
-        let mut y1 = v.clone();
-        for j in 1..n_v {
-            let vj = j as f64 * dv;
-            let n_inner = n_s - 1;
-            let mut a = vec![0.0; n_inner];
-            let mut b = vec![0.0; n_inner];
-            let mut c = vec![0.0; n_inner];
-            let mut rhs = vec![0.0; n_inner];
-
-            for i in 1..n_s {
-                let s = i as f64 * ds;
-                let alpha_s = 0.5 * vj * s * s / (ds * ds);
-                let drift_s = r * s;
-                let (s_lo_c, s_mid_c, s_hi_c) = if alpha_s >= 0.5 * drift_s.abs() / ds {
-                    let beta_s = 0.5 * drift_s / ds;
-                    (alpha_s - beta_s, -2.0 * alpha_s, alpha_s + beta_s)
-                } else if drift_s >= 0.0 {
-                    (alpha_s, -2.0 * alpha_s - drift_s / ds, alpha_s + drift_s / ds)
-                } else {
-                    (alpha_s - drift_s / ds, -2.0 * alpha_s + drift_s / ds, alpha_s)
-                };
-
-                let idx = i - 1;
-                a[idx] = -theta_cn * dt * s_lo_c;
-                b[idx] = 1.0 - theta_cn * dt * (s_mid_c - 0.5 * r);
-                c[idx] = -theta_cn * dt * s_hi_c;
-                rhs[idx] = y0[i][j] - theta_cn * dt * a1_old[i][j];
-
-                if i == 1 {
-                    rhs[0] -= a[0] * v[0][j];
-                }
-                if i == n_s - 1 {
-                    rhs[n_inner - 1] -= c[n_inner - 1] * v[n_s][j];
-                }
-            }
-
-            let sol = thomas_solve(&a, &b, &c, &rhs)?;
-            for i in 1..n_s {
-                y1[i][j] = sol[i - 1];
-            }
-        }
-
-        // Douglas ADI Step 2: (I - theta*dt*A_2) V^{n+1} = Y_1 - theta*dt*A_2 V^n
-        for i in 1..n_s {
-            let n_inner = n_v - 1;
-            let mut a = vec![0.0; n_inner];
-            let mut b = vec![0.0; n_inner];
-            let mut c = vec![0.0; n_inner];
-            let mut rhs = vec![0.0; n_inner];
-
-            for j in 1..n_v {
-                let vj = j as f64 * dv;
-                let alpha_v = 0.5 * sigma2_v * vj / (dv * dv);
-                let drift_v = params.kappa * (params.theta - vj.max(0.0));
-                let (v_lo_c, v_mid_c, v_hi_c) = if drift_v >= 0.0 {
-                    (alpha_v, -2.0 * alpha_v - drift_v / dv, alpha_v + drift_v / dv)
-                } else {
-                    (alpha_v - drift_v / dv, -2.0 * alpha_v + drift_v / dv, alpha_v)
-                };
-
-                let idx = j - 1;
-                a[idx] = -theta_cn * dt * v_lo_c;
-                b[idx] = 1.0 - theta_cn * dt * (v_mid_c - 0.5 * r);
-                c[idx] = -theta_cn * dt * v_hi_c;
-                rhs[idx] = y1[i][j] - theta_cn * dt * a2_old[i][j];
-
-                if j == 1 {
-                    // Zero-gradient Neumann BC at v = 0
-                    b[0] += a[0];
-                    a[0] = 0.0;
-                }
-                if j == n_v - 1 {
-                    // Zero-gradient Neumann BC at v = v_max
-                    b[n_inner - 1] += c[n_inner - 1];
-                    c[n_inner - 1] = 0.0;
-                }
-            }
-
-            let sol = thomas_solve(&a, &b, &c, &rhs)?;
-            for j in 1..n_v {
-                v[i][j] = sol[j - 1];
-            }
-            v[i][0] = v[i][1];
-            v[i][n_v] = v[i][n_v - 1];
+impl HestonStep {
+    /// Weights of `A_1` (spot direction) on the nodes below, at and above `s`.
+    fn spot_weights(&self, s: f64, vj: f64) -> (f64, f64, f64) {
+        let ds = self.ds;
+        let alpha_s = 0.5 * vj * s * s / (ds * ds);
+        let drift_s = self.params.rate * s;
+        if alpha_s >= 0.5 * drift_s.abs() / ds {
+            let beta_s = 0.5 * drift_s / ds;
+            (alpha_s - beta_s, -2.0 * alpha_s, alpha_s + beta_s)
+        } else {
+            upwind_weights(alpha_s, drift_s, ds)
         }
     }
 
-    // Interpolate at (s0, v0)
-    let si = ((params.s0 / ds) as usize).min(n_s - 1);
-    let vi = ((params.v0 / dv) as usize).min(n_v - 1);
-    let sf = (params.s0 - si as f64 * ds) / ds;
-    let vf = (params.v0 - vi as f64 * dv) / dv;
+    /// Weights of `A_2` (variance direction) on the nodes below, at and above `vj`.
+    ///
+    /// Upwind advection keeps a strict M-matrix at all Peclet numbers.
+    fn variance_weights(&self, vj: f64) -> (f64, f64, f64) {
+        let dv = self.dv;
+        let sigma2_v = self.params.sigma_v * self.params.sigma_v;
+        let alpha_v = 0.5 * sigma2_v * vj / (dv * dv);
+        let drift_v = self.params.kappa * (self.params.theta - vj.max(0.0));
+        upwind_weights(alpha_v, drift_v, dv)
+    }
 
-    let v00 = v[si][vi];
-    let v10 = v[si + 1][vi];
-    let v01 = v[si][vi + 1];
-    let v11 = v[si + 1][vi + 1];
+    /// One row of `I - dt * A`; each direction carries half of the discounting.
+    fn implicit_row(&self, (lo, mid, hi): (f64, f64, f64)) -> (f64, f64, f64) {
+        let dt = self.dt;
+        (
+            -dt * lo,
+            1.0 - dt * (mid - 0.5 * self.params.rate),
+            -dt * hi,
+        )
+    }
 
-    Ok(v00 * (1.0 - sf) * (1.0 - vf)
-        + v10 * sf * (1.0 - vf)
-        + v01 * (1.0 - sf) * vf
-        + v11 * sf * vf)
+    /// Stage 1, for every interior variance node: `(I - dt*A_1) Y_1 = Y_0 - dt*A_1 V^n`.
+    fn solve_spot_lines(
+        &self,
+        v_old: &[Vec<f64>],
+        upper_s_bc: f64,
+    ) -> Result<Vec<StageLine>, PdeError> {
+        let mut lines = Vec::with_capacity(v_old.len());
+        for (j, rows) in node_numbers(1.0).zip(v_old.windows(3)) {
+            let [below, here, above] = rows else {
+                continue;
+            };
+            lines.push(self.solve_spot_line(j * self.dv, [below, here, above], upper_s_bc)?);
+        }
+        Ok(lines)
+    }
+
+    fn solve_spot_line(
+        &self,
+        vj: f64,
+        [below, here, above]: [&[f64]; 3],
+        upper_s_bc: f64,
+    ) -> Result<StageLine, PdeError> {
+        let (r, ds, dv, dt) = (self.params.rate, self.ds, self.dv, self.dt);
+        let sqrt_vj = vj.max(0.0).sqrt();
+        let (v_lo_c, v_mid_c, v_hi_c) = self.variance_weights(vj);
+
+        let mut system = TridiagonalSystem::with_capacity(here.len());
+        let mut l_v_line = Vec::with_capacity(here.len());
+        let windows = below.windows(3).zip(here.windows(3)).zip(above.windows(3));
+        for (i, ((below_w, here_w), above_w)) in node_numbers(1.0).zip(windows) {
+            let (
+                &[below_lo, below_mid, below_hi],
+                &[lo, mid, hi],
+                &[above_lo, above_mid, above_hi],
+            ) = (below_w, here_w, above_w)
+            else {
+                continue;
+            };
+            let s = i * ds;
+            let weights = self.spot_weights(s, vj);
+            let (s_lo_c, s_mid_c, s_hi_c) = weights;
+            let l_s = s_lo_c * lo + s_mid_c * mid + s_hi_c * hi - 0.5 * r * mid;
+            let l_v = v_lo_c * below_mid + v_mid_c * mid + v_hi_c * above_mid - 0.5 * r * mid;
+            let cross = self.params.rho * self.params.sigma_v * s * sqrt_vj / (4.0 * ds * dv)
+                * (above_hi - below_hi - above_lo + below_lo);
+
+            let y0 = mid + dt * (l_s + l_v + cross);
+            system.push(self.implicit_row(weights), y0 - dt * l_s);
+            l_v_line.push(l_v);
+        }
+        system.apply_dirichlet(0.0, upper_s_bc);
+        Ok(system.solve()?.into_iter().zip(l_v_line).collect())
+    }
+
+    /// Stage 2, for every interior spot node: `(I - dt*A_2) V^{n+1} = Y_1 - dt*A_2 V^n`.
+    fn solve_variance_lines(
+        &self,
+        stage: Vec<StageLine>,
+        n_s: usize,
+        n_v: usize,
+        upper_s_bc: f64,
+    ) -> Result<Vec<Vec<f64>>, PdeError> {
+        let rows: Vec<(f64, f64, f64)> = node_numbers(1.0)
+            .take(stage.len())
+            .map(|j| self.implicit_row(self.variance_weights(j * self.dv)))
+            .collect();
+        let mut stage: Vec<_> = stage.into_iter().map(Vec::into_iter).collect();
+
+        let mut v = vec![vec![0.0]; n_v.saturating_add(1)];
+        for _ in 1..n_s {
+            let mut system = TridiagonalSystem::with_capacity(rows.len());
+            for (row, (y1, l_v)) in rows.iter().zip(stage.iter_mut().filter_map(Iterator::next)) {
+                system.push(*row, y1 - self.dt * l_v);
+            }
+            system.apply_zero_gradient();
+            let interior = system.solve()?;
+
+            // Zero gradient at v = 0 and v = v_max: repeat the first and last interior value.
+            let line = interior
+                .first()
+                .into_iter()
+                .chain(&interior)
+                .chain(interior.last());
+            for (values, value) in v.iter_mut().zip(line) {
+                values.push(*value);
+            }
+        }
+        for values in &mut v {
+            values.push(upper_s_bc);
+        }
+        Ok(v)
+    }
+
+    /// Bilinear interpolation at `(s0, v0)`.
+    fn interpolate(&self, v: &[Vec<f64>], n_s: usize, n_v: usize) -> Result<f64, PdeError> {
+        let (s0, v0, ds, dv) = (self.params.s0, self.params.v0, self.ds, self.dv);
+        let si = node_below(s0 / ds, n_s.saturating_sub(1));
+        let vi = node_below(v0 / dv, n_v.saturating_sub(1));
+        let sf = (s0 - count_to_f64(si) * ds) / ds;
+        let vf = (v0 - count_to_f64(vi) * dv) / dv;
+
+        let spot_pair = |j: usize| v.get(j).and_then(|values| neighbours(values, si));
+        let (v00, v10) = spot_pair(vi).ok_or(PdeError::TooSmall)?;
+        let (v01, v11) = spot_pair(vi.saturating_add(1)).ok_or(PdeError::TooSmall)?;
+
+        Ok(v00 * (1.0 - sf) * (1.0 - vf)
+            + v10 * sf * (1.0 - vf)
+            + v01 * (1.0 - sf) * vf
+            + v11 * sf * vf)
+    }
+}
+
+/// Diffusion `alpha` plus one-sided advection taken against the drift, on spacing `h`.
+fn upwind_weights(alpha: f64, drift: f64, h: f64) -> (f64, f64, f64) {
+    if drift >= 0.0 {
+        (alpha, -2.0 * alpha - drift / h, alpha + drift / h)
+    } else {
+        (alpha - drift / h, -2.0 * alpha + drift / h, alpha)
+    }
 }
 
 #[cfg(test)]
@@ -258,5 +283,38 @@ mod tests {
             price > 0.0 && price.is_finite(),
             "Heston PDE price: {price}"
         );
+    }
+
+    #[test]
+    fn bad_inputs_are_errors() {
+        let params = HestonPdeParams {
+            s0: 100.0,
+            v0: 0.04,
+            strike: 100.0,
+            rate: 0.05,
+            kappa: 2.0,
+            theta: 0.04,
+            sigma_v: 0.3,
+            rho: -0.5,
+            expiry: 1.0,
+        };
+        let grid = HestonGrid {
+            n_spot: 10,
+            n_var: 5,
+            n_time: 2,
+            ..HestonGrid::default()
+        };
+        assert!(heston_call_pde(params, &grid).is_ok());
+
+        let no_variance = HestonGrid { n_var: 0, ..grid };
+        let result = heston_call_pde(params, &no_variance);
+        assert!(matches!(result, Err(PdeError::TooSmall)));
+
+        let nan_rate = HestonPdeParams {
+            rate: f64::NAN,
+            ..params
+        };
+        let result = heston_call_pde(nan_rate, &grid);
+        assert!(matches!(result, Err(PdeError::InvalidParam(_))));
     }
 }

@@ -1,6 +1,8 @@
 //! American option wrapper: CN + PSOR.
 
+use crate::grid::{count_to_f64, interpolate_uniform, node_numbers};
 use crate::psor::psor_solve;
+use crate::tridiagonal::TridiagonalSystem;
 use crate::PdeError;
 
 /// Price an American option using Crank-Nicolson + PSOR (`q = 0.0`).
@@ -16,7 +18,9 @@ pub fn price_american(
     n_time: usize,
     s_max_mult: f64,
 ) -> Result<f64, PdeError> {
-    price_american_with_yield(kind, spot, strike, rate, 0.0, vol, expiry, n_price, n_time, s_max_mult)
+    price_american_with_yield(
+        kind, spot, strike, rate, 0.0, vol, expiry, n_price, n_time, s_max_mult,
+    )
 }
 
 /// Price an American option with continuous dividend yield `q` using Crank-Nicolson + PSOR.
@@ -37,13 +41,18 @@ pub fn price_american_with_yield(
         return Err(PdeError::TooSmall);
     }
     if !spot.is_finite() || spot <= 0.0 || !strike.is_finite() || strike <= 0.0 || expiry <= 0.0 {
-        return Err(PdeError::InvalidParam("spot, strike, expiry must be positive".into()));
+        return Err(PdeError::InvalidParam(
+            "spot, strike, expiry must be positive".into(),
+        ));
     }
     let s_max = s_max_mult * strike;
-    let dx = s_max / n_price as f64;
-    let dt = expiry / n_time as f64;
-    let sigma2 = vol * vol;
-    let drift = rate - dividend_yield;
+    let dx = s_max / count_to_f64(n_price);
+    if dx.is_nan() || dx.abs() <= 0.0 {
+        return Err(PdeError::InvalidParam(
+            "s_max_mult must give a non-zero price grid".into(),
+        ));
+    }
+    let dt = expiry / count_to_f64(n_time);
 
     let payoff_fn = |s: f64| -> f64 {
         match kind {
@@ -61,56 +70,87 @@ pub fn price_american_with_yield(
         _ => s_max - strike,
     };
 
-    let mut v = vec![0.0; n_price + 1];
-    for i in 0..=n_price {
-        let s = i as f64 * dx;
-        v[i] = payoff_fn(s);
+    let mut v: Vec<f64> = node_numbers(0.0)
+        .take(n_price.saturating_add(1))
+        .map(|i| payoff_fn(i * dx))
+        .collect();
+
+    let step = AmericanStep {
+        rate,
+        drift: rate - dividend_yield,
+        sigma2: vol * vol,
+        dx,
+        dt,
+    };
+    step.solve(&mut v, n_time, bc_lower, bc_upper)?;
+
+    let price = interpolate_uniform(&v, dx, spot);
+    if price.is_nan() {
+        return Err(PdeError::InvalidParam("price is NaN".into()));
+    }
+    Ok(price)
+}
+
+/// Constants of one Crank-Nicolson step on the American grid.
+struct AmericanStep {
+    rate: f64,
+    drift: f64,
+    sigma2: f64,
+    dx: f64,
+    dt: f64,
+}
+
+impl AmericanStep {
+    /// Steps `v` back from expiry; on entry it holds the payoff, which is also the exercise floor.
+    fn solve(
+        &self,
+        v: &mut Vec<f64>,
+        n_time: usize,
+        bc_lower: f64,
+        bc_upper: f64,
+    ) -> Result<(), PdeError> {
+        let floor: Vec<f64> = v.windows(3).filter_map(|w| w.get(1)).copied().collect();
+        for _ in 0..n_time {
+            let mut system = self.system(v);
+            system.apply_dirichlet(bc_lower, bc_upper);
+            let TridiagonalSystem { a, b, c, rhs } = &system;
+            let interior = psor_solve(a, b, c, rhs, &floor, 1.2, 1e-8, 500)?;
+            v.clear();
+            v.push(bc_lower);
+            v.extend(interior);
+            v.push(bc_upper);
+        }
+        Ok(())
     }
 
-    let payoff_interior: Vec<f64> = (1..n_price).map(|i| payoff_fn(i as f64 * dx)).collect();
-
-    for _ in 0..n_time {
-        let mut a = vec![0.0; n_price - 1];
-        let mut b = vec![0.0; n_price - 1];
-        let mut c = vec![0.0; n_price - 1];
-        let mut rhs = vec![0.0; n_price - 1];
-
-        for i in 1..n_price {
-            let s = i as f64 * dx;
+    /// The system for the interior nodes, given the values `v` of the later time level.
+    fn system(&self, v: &[f64]) -> TridiagonalSystem {
+        let &Self {
+            rate,
+            drift,
+            sigma2,
+            dx,
+            dt,
+        } = self;
+        let mut system = TridiagonalSystem::with_capacity(v.len());
+        for (i, window) in node_numbers(1.0).zip(v.windows(3)) {
+            let &[v_below, v_here, v_above] = window else {
+                continue;
+            };
+            let s = i * dx;
             let alpha = 0.5 * sigma2 * s * s / (dx * dx);
             let beta = 0.5 * drift * s / dx;
 
-            let bi = 1.0 + dt * (alpha + 0.5 * rate);
-            let idx = i - 1;
-            a[idx] = 0.5 * dt * (-alpha + beta);
-            b[idx] = bi;
-            c[idx] = -0.5 * dt * (alpha + beta);
-            rhs[idx] = (1.0 - dt * (alpha + 0.5 * rate)) * v[i]
-                + (-0.5 * dt * (-alpha + beta)) * v[i - 1]
-                + (0.5 * dt * (alpha + beta)) * v[i + 1];
-
-            if i == 1 {
-                rhs[0] -= a[0] * bc_lower;
-            }
-            if i == n_price - 1 {
-                rhs[n_price - 2] -= c[n_price - 2] * bc_upper;
-            }
+            let a = 0.5 * dt * (-alpha + beta);
+            let b = 1.0 + dt * (alpha + 0.5 * rate);
+            let c = -0.5 * dt * (alpha + beta);
+            let rhs = (1.0 - dt * (alpha + 0.5 * rate)) * v_here
+                + (-0.5 * dt * (-alpha + beta)) * v_below
+                + (0.5 * dt * (alpha + beta)) * v_above;
+            system.push((a, b, c), rhs);
         }
-
-        let sol = psor_solve(&a, &b, &c, &rhs, &payoff_interior, 1.2, 1e-8, 500)?;
-        for i in 1..n_price {
-            v[i] = sol[i - 1];
-        }
-        v[0] = bc_lower;
-        v[n_price] = bc_upper;
+        system
     }
-
-    let idx = (spot / dx).floor() as usize;
-    if idx + 1 >= v.len() {
-        return Ok(*v.last().unwrap_or(&0.0));
-    }
-    let frac = (spot - idx as f64 * dx) / dx;
-    Ok(v[idx] * (1.0 - frac) + v[idx + 1] * frac)
 }
 
 #[cfg(test)]
@@ -128,5 +168,18 @@ mod tests {
         cn.solve(100.0, 0.0).unwrap();
         let eu = cn.interpolate(100.0);
         assert!(am >= eu - 0.01, "American {am} < European {eu}");
+    }
+
+    #[test]
+    fn bad_inputs_are_errors() {
+        let price = |vol, s_max_mult| {
+            price_american("put", 90.0, 100.0, 0.05, vol, 1.0, 20, 10, s_max_mult)
+        };
+        assert!(price(0.2, 4.0).is_ok());
+        assert!(matches!(price(0.2, 0.0), Err(PdeError::InvalidParam(_))));
+        assert!(matches!(
+            price(0.2, f64::NAN),
+            Err(PdeError::InvalidParam(_))
+        ));
     }
 }

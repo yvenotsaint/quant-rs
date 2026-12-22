@@ -1,6 +1,9 @@
 //! Crank-Nicolson scheme for 1D Black-Scholes PDE.
 
-use crate::{thomas_solve, PdeError};
+use crate::discrete_barrier::apply_barrier;
+use crate::grid::{count_to_f64, interpolate_uniform, node_numbers};
+use crate::tridiagonal::TridiagonalSystem;
+use crate::PdeError;
 
 /// 1D Crank-Nicolson solver on a uniform price grid.
 pub struct CnScheme {
@@ -27,7 +30,9 @@ impl CnScheme {
         s_max_mult: f64,
         payoff_fn: impl Fn(f64) -> f64,
     ) -> Self {
-        Self::new_with_yield(strike, rate, 0.0, vol, expiry, n_price, n_time, s_max_mult, payoff_fn)
+        Self::new_with_yield(
+            strike, rate, 0.0, vol, expiry, n_price, n_time, s_max_mult, payoff_fn,
+        )
     }
 
     /// Build a new CN scheme for BS PDE with continuous dividend yield `q`.
@@ -44,13 +49,20 @@ impl CnScheme {
         payoff_fn: impl Fn(f64) -> f64,
     ) -> Self {
         let s_max = s_max_mult * strike;
-        let dx = if n_price > 0 { s_max / n_price as f64 } else { 0.0 };
-        let dt = if n_time > 0 { expiry / n_time as f64 } else { 0.0 };
-        let mut v = vec![0.0; n_price + 1];
-        for i in 0..=n_price {
-            let s = i as f64 * dx;
-            v[i] = payoff_fn(s);
-        }
+        let dx = if n_price > 0 {
+            s_max / count_to_f64(n_price)
+        } else {
+            0.0
+        };
+        let dt = if n_time > 0 {
+            expiry / count_to_f64(n_time)
+        } else {
+            0.0
+        };
+        let v = node_numbers(0.0)
+            .take(n_price.saturating_add(1))
+            .map(|i| payoff_fn(i * dx))
+            .collect();
         Self {
             v,
             dx,
@@ -83,14 +95,13 @@ impl CnScheme {
         let drift = r - self.dividend_yield;
         let one_minus_theta = 1.0 - theta;
 
-        let n_inner = m - 1;
-        let mut a = vec![0.0; n_inner];
-        let mut b = vec![0.0; n_inner];
-        let mut c = vec![0.0; n_inner];
-        let mut rhs = vec![0.0; n_inner];
-
-        for i in 1..m {
-            let s = i as f64 * dx;
+        let nodes = self.v.get_mut(..=m).ok_or(PdeError::TooSmall)?;
+        let mut system = TridiagonalSystem::with_capacity(m);
+        for (i, window) in node_numbers(1.0).zip(nodes.windows(3)) {
+            let &[v_below, v_here, v_above] = window else {
+                continue;
+            };
+            let s = i * dx;
             let alpha = 0.5 * sigma2 * s * s / (dx * dx);
             let beta = 0.5 * drift * s / dx;
 
@@ -104,26 +115,18 @@ impl CnScheme {
             let bi_rhs = 1.0 - one_minus_theta * dt * (2.0 * alpha + r);
             let ci_rhs = one_minus_theta * dt * (alpha + beta);
 
-            let idx = i - 1;
-            a[idx] = ai;
-            b[idx] = bi;
-            c[idx] = ci;
-            rhs[idx] = ai_rhs * self.v[i - 1] + bi_rhs * self.v[i] + ci_rhs * self.v[i + 1];
-
-            if i == 1 {
-                rhs[0] -= ai * bc_lower;
-            }
-            if i == m - 1 {
-                rhs[n_inner - 1] -= ci * bc_upper;
-            }
+            let rhs = ai_rhs * v_below + bi_rhs * v_here + ci_rhs * v_above;
+            system.push((ai, bi, ci), rhs);
         }
+        system.apply_dirichlet(bc_lower, bc_upper);
 
-        let sol = thomas_solve(&a, &b, &c, &rhs)?;
-        for i in 1..m {
-            self.v[i] = sol[i - 1];
+        let interior = system.solve()?;
+        let solution = std::iter::once(bc_lower)
+            .chain(interior)
+            .chain(std::iter::once(bc_upper));
+        for (node, value) in nodes.iter_mut().zip(solution) {
+            *node = value;
         }
-        self.v[0] = bc_lower;
-        self.v[m] = bc_upper;
         Ok(())
     }
 
@@ -180,27 +183,22 @@ impl CnScheme {
         }
 
         let dx = self.dx;
-        let n_price = self.n_price;
-        let grid: Vec<f64> = (0..=n_price).map(|i| i as f64 * dx).collect();
+        let grid: Vec<f64> = node_numbers(0.0)
+            .take(self.n_price.saturating_add(1))
+            .map(|i| i * dx)
+            .collect();
         let dt = self.dt;
-        let total_t = self.n_time as f64 * dt;
+        let total_t = count_to_f64(self.n_time) * dt;
 
-        for step_idx in 0..self.n_time {
+        for steps_taken in node_numbers(1.0).take(self.n_time) {
             self.step(bc_lower, bc_upper)?;
-            // Backward time after taking step_idx + 1 steps from T
-            let t = total_t - ((step_idx + 1) as f64) * dt;
-
-            for &obs_t in observation_dates {
-                if (t - obs_t).abs() < dt * 0.5 + 1e-12 {
-                    crate::discrete_barrier::apply_barrier(
-                        &mut self.v,
-                        &grid,
-                        barrier,
-                        true,
-                        |_| 0.0,
-                    );
-                    break;
-                }
+            // Backward time after `steps_taken` steps from T
+            let t = total_t - steps_taken * dt;
+            let observed = observation_dates
+                .iter()
+                .any(|obs_t| (t - obs_t).abs() < dt * 0.5 + 1e-12);
+            if observed {
+                apply_barrier(&mut self.v, &grid, barrier, true, |_| 0.0);
             }
         }
         Ok(())
@@ -208,12 +206,7 @@ impl CnScheme {
 
     /// Interpolate the solution at spot `s`.
     pub fn interpolate(&self, s: f64) -> f64 {
-        let idx = (s / self.dx).floor() as usize;
-        if idx + 1 >= self.v.len() {
-            return *self.v.last().unwrap_or(&0.0);
-        }
-        let f = (s - idx as f64 * self.dx) / self.dx;
-        self.v[idx] * (1.0 - f) + self.v[idx + 1] * f
+        interpolate_uniform(&self.v, self.dx, s)
     }
 }
 
@@ -325,5 +318,18 @@ mod tests {
             "PDE American 200x200: {}ms (release target: <50ms)",
             elapsed.as_millis()
         );
+    }
+
+    #[test]
+    fn too_few_values_for_the_grid_is_an_error() {
+        let mut cn = CnScheme::new(100.0, 0.05, 0.2, 1.0, 10, 10, 4.0, |s| s);
+        cn.v.pop();
+        assert!(matches!(cn.step(0.0, 400.0), Err(PdeError::TooSmall)));
+    }
+
+    #[test]
+    fn interpolate_without_a_price_grid_returns_the_only_value() {
+        let cn = CnScheme::new(100.0, 0.05, 0.2, 1.0, 0, 10, 4.0, |_| 7.0);
+        assert_eq!(cn.interpolate(100.0), 7.0);
     }
 }

@@ -20,7 +20,7 @@ pub fn rannacher_steps(
         cn.step_implicit(half_dt, bc_lower, bc_upper)?;
         cn.step_implicit(half_dt, bc_lower, bc_upper)?;
     }
-    cn.n_time -= steps;
+    cn.n_time = cn.n_time.saturating_sub(steps);
     Ok(())
 }
 

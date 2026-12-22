@@ -29,19 +29,23 @@ pub fn psor_solve(
 
     for _iter in 0..max_iter {
         let mut max_res = 0.0_f64;
-        for i in 0..n {
-            let mut sum = rhs[i];
-            if i > 0 {
-                sum -= a[i] * x[i - 1];
+        let mut prev: Option<f64> = None;
+        let mut nodes = x.iter_mut().peekable();
+        for ((((ai, bi), ci), di), floor) in a.iter().zip(b).zip(c).zip(rhs).zip(payoff) {
+            let Some(xi) = nodes.next() else { break };
+            let mut sum = *di;
+            if let Some(below) = prev {
+                sum -= ai * below;
             }
-            if i + 1 < n {
-                sum -= c[i] * x[i + 1];
+            if let Some(above) = nodes.peek() {
+                sum -= ci * **above;
             }
-            let new_val = sum / b[i];
-            let updated = x[i] + omega * (new_val - x[i]);
-            let projected = updated.max(payoff[i]);
-            max_res = max_res.max((projected - x[i]).abs());
-            x[i] = projected;
+            let new_val = sum / bi;
+            let updated = *xi + omega * (new_val - *xi);
+            let projected = updated.max(*floor);
+            max_res = max_res.max((projected - *xi).abs());
+            *xi = projected;
+            prev = Some(projected);
         }
         if max_res < tol {
             return Ok(x);
