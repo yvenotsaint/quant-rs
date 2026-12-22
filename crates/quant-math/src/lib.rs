@@ -299,7 +299,20 @@ impl BrentState {
     }
 }
 
+/// Passes `value` through, or fails if it is NaN: a NaN has no sign, so it cannot bracket a root.
+fn reject_nan(value: f64) -> Result<f64, MathError> {
+    if value.is_nan() {
+        return Err(MathError::Domain("function returned NaN".into()));
+    }
+    Ok(value)
+}
+
 /// 1D Brent's method root finder (bracketed superlinear convergence, matching QuantLib `Brent`).
+///
+/// # Errors
+///
+/// [`MathError::Domain`] if the root is not bracketed, `f` returns NaN at a point the search
+/// relies on, or the search does not converge in `max_iter` steps.
 pub fn brent<F>(f: F, a: f64, b: f64, tol: f64, max_iter: usize) -> Result<f64, MathError>
 where
     F: Fn(f64) -> f64,
@@ -312,6 +325,8 @@ where
     if fb.abs() <= tol {
         return Ok(b);
     }
+    reject_nan(fa)?;
+    reject_nan(fb)?;
     if fa * fb > 0.0 {
         return Err(MathError::Domain("root not bracketed".into()));
     }
@@ -336,7 +351,7 @@ where
         }
         state.choose_step(half_width, step_tol);
         state.advance(half_width, step_tol);
-        state.fb = f(state.b);
+        state.fb = reject_nan(f(state.b))?;
     }
     Err(MathError::Domain("brent did not converge".into()))
 }
@@ -369,6 +384,11 @@ where
 }
 
 /// 1D bisection root finder on a bracket `[lo, hi]` where `f(lo)` and `f(hi)` have opposite signs.
+///
+/// # Errors
+///
+/// [`MathError::Domain`] if the root is not bracketed, `f` returns NaN at either end or at a
+/// midpoint, or the search does not converge in `max_iter` steps.
 pub fn bisect<F: Fn(f64) -> f64>(
     f: F,
     mut lo: f64,
@@ -376,14 +396,14 @@ pub fn bisect<F: Fn(f64) -> f64>(
     tol: f64,
     max_iter: usize,
 ) -> Result<f64, MathError> {
-    let mut flo = f(lo);
-    let fhi = f(hi);
+    let mut flo = reject_nan(f(lo))?;
+    let fhi = reject_nan(f(hi))?;
     if flo * fhi > 0.0 {
         return Err(MathError::Domain("root not bracketed".into()));
     }
     for _ in 0..max_iter {
         let mid = 0.5 * (lo + hi);
-        let fm = f(mid);
+        let fm = reject_nan(f(mid))?;
         if fm.abs() < tol || (hi - lo).abs() < tol {
             return Ok(mid);
         }
@@ -418,6 +438,46 @@ mod tests {
     fn bisect_finds_sqrt2() {
         let r = bisect(|x| x * x - 2.0, 1.0, 2.0, 1e-12, 100).unwrap();
         assert!((r - 2f64.sqrt()).abs() < 1e-10);
+    }
+
+    fn assert_nan_error(result: Result<f64, MathError>) {
+        assert_eq!(
+            result,
+            Err(MathError::Domain("function returned NaN".into()))
+        );
+    }
+
+    #[test]
+    fn bracketing_solvers_reject_nan_inside_the_bracket() {
+        // Opposite signs at the ends, no root, NaN in between.
+        let f = |x: f64| {
+            if x <= 0.0 {
+                -1.0
+            } else if x >= 1.0 {
+                1.0
+            } else {
+                f64::NAN
+            }
+        };
+        assert_nan_error(bisect(f, 0.0, 1.0, 1e-10, 200));
+        assert_nan_error(brent(f, 0.0, 1.0, 1e-10, 200));
+    }
+
+    #[test]
+    fn bracketing_solvers_reject_nan_at_either_end() {
+        let nan_high = |x: f64| if x > 0.3 { f64::NAN } else { -1.0 };
+        let nan_low = |x: f64| if x < 0.7 { f64::NAN } else { 1.0 };
+        assert_nan_error(bisect(nan_high, 0.0, 1.0, 1e-10, 200));
+        assert_nan_error(brent(nan_high, 0.0, 1.0, 1e-10, 200));
+        assert_nan_error(bisect(nan_low, 0.0, 1.0, 1e-10, 200));
+        assert_nan_error(brent(nan_low, 0.0, 1.0, 1e-10, 200));
+    }
+
+    #[test]
+    fn brent_keeps_a_root_at_one_end_when_the_other_is_nan() {
+        let f = |x: f64| if x > 0.5 { f64::NAN } else { x };
+        assert_eq!(brent(f, 0.0, 1.0, 1e-10, 200), Ok(0.0));
+        assert_eq!(brent(f, 1.0, 0.0, 1e-10, 200), Ok(0.0));
     }
 
     #[test]
