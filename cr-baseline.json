@@ -1,0 +1,137 @@
+{
+  "all_targets": false,
+  "crates": {
+    "payoff-dsl": {
+      "clippy::arithmetic_side_effects": 12,
+      "clippy::as_conversions": 15,
+      "clippy::else_if_without_else": 1,
+      "clippy::shadow_unrelated": 2,
+      "clippy::too_many_arguments": 6,
+      "clippy::too_many_lines": 8,
+      "clippy::unreachable": 7,
+      "clippy::wildcard_enum_match_arm": 9,
+      "unreachable_pub": 13
+    },
+    "pe-conventions": {
+      "clippy::arithmetic_side_effects": 66,
+      "clippy::as_conversions": 46,
+      "clippy::expect_used": 6,
+      "clippy::indexing_slicing": 4,
+      "clippy::too_many_arguments": 1,
+      "clippy::too_many_lines": 2,
+      "clippy::unwrap_used": 27,
+      "clippy::wildcard_enum_match_arm": 9
+    },
+    "ql-parity-tests": {
+      "clippy::unwrap_used": 1
+    },
+    "quant-calib": {
+      "clippy::arithmetic_side_effects": 28,
+      "clippy::indexing_slicing": 47,
+      "clippy::shadow_unrelated": 2,
+      "clippy::too_many_lines": 2,
+      "clippy::unwrap_used": 1
+    },
+    "quant-credit": {
+      "clippy::arithmetic_side_effects": 9,
+      "clippy::as_conversions": 28,
+      "clippy::indexing_slicing": 14,
+      "clippy::too_many_arguments": 4,
+      "clippy::unwrap_used": 2
+    },
+    "quant-curves": {
+      "clippy::arithmetic_side_effects": 9,
+      "clippy::as_conversions": 7,
+      "clippy::indexing_slicing": 55,
+      "clippy::too_many_lines": 4,
+      "clippy::wildcard_enum_match_arm": 1
+    },
+    "quant-engines": {
+      "clippy::arithmetic_side_effects": 70,
+      "clippy::as_conversions": 75,
+      "clippy::else_if_without_else": 2,
+      "clippy::indexing_slicing": 116,
+      "clippy::too_many_arguments": 1,
+      "clippy::too_many_lines": 17
+    },
+    "quant-market": {
+      "clippy::arithmetic_side_effects": 10,
+      "clippy::as_conversions": 2,
+      "clippy::indexing_slicing": 7,
+      "clippy::too_many_lines": 2,
+      "clippy::unwrap_used": 1
+    },
+    "quant-math": {
+      "clippy::arithmetic_side_effects": 29,
+      "clippy::indexing_slicing": 69,
+      "clippy::too_many_lines": 1,
+      "clippy::unwrap_used": 6
+    },
+    "quant-mc": {
+      "clippy::arithmetic_side_effects": 57,
+      "clippy::as_conversions": 49,
+      "clippy::expect_used": 1,
+      "clippy::indexing_slicing": 120,
+      "clippy::too_many_arguments": 2,
+      "clippy::too_many_lines": 3,
+      "clippy::unwrap_used": 2
+    },
+    "quant-models": {
+      "clippy::arithmetic_side_effects": 20,
+      "clippy::as_conversions": 26,
+      "clippy::cognitive_complexity": 1,
+      "clippy::expect_used": 3,
+      "clippy::indexing_slicing": 41,
+      "clippy::too_many_arguments": 4,
+      "clippy::too_many_lines": 18,
+      "clippy::wildcard_enum_match_arm": 2
+    },
+    "quant-payoffs": {
+      "clippy::as_conversions": 3,
+      "clippy::else_if_without_else": 1,
+      "clippy::indexing_slicing": 3,
+      "clippy::too_many_lines": 3,
+      "clippy::wildcard_enum_match_arm": 2
+    },
+    "quant-pde": {
+      "clippy::arithmetic_side_effects": 75,
+      "clippy::as_conversions": 31,
+      "clippy::cognitive_complexity": 1,
+      "clippy::indexing_slicing": 130,
+      "clippy::too_many_arguments": 2,
+      "clippy::too_many_lines": 2
+    },
+    "quant-rates-models": {
+      "clippy::arithmetic_side_effects": 52,
+      "clippy::as_conversions": 24,
+      "clippy::indexing_slicing": 159,
+      "clippy::too_many_lines": 11,
+      "clippy::unwrap_used": 5
+    },
+    "quant-risk": {
+      "clippy::arithmetic_side_effects": 5,
+      "clippy::as_conversions": 11,
+      "clippy::indexing_slicing": 19,
+      "clippy::too_many_lines": 1
+    },
+    "quant-surfaces": {
+      "clippy::arithmetic_side_effects": 48,
+      "clippy::as_conversions": 4,
+      "clippy::indexing_slicing": 137,
+      "clippy::too_many_lines": 8
+    },
+    "quantlib-sys": {
+      "clippy::arithmetic_side_effects": 2,
+      "clippy::as_conversions": 1,
+      "clippy::too_many_arguments": 2,
+      "clippy::too_many_lines": 2,
+      "clippy::unwrap_used": 1,
+      "clippy::wildcard_imports": 1
+    }
+  },
+  "schema_version": 1,
+  "scope": "workspace",
+  "standard": "CR-RUST-STD 1.0 (50 LoC CR-003)",
+  "total": 1951,
+  "updated_utc": "2026-12-22T19:30:27Z"
+}
