@@ -8,10 +8,7 @@ use std::collections::HashSet;
 
 #[inline]
 pub fn is_weekend(d: NaiveDate) -> bool {
-    matches!(
-        d.weekday(),
-        Weekday::Sat | Weekday::Sun
-    )
+    matches!(d.weekday(), Weekday::Sat | Weekday::Sun)
 }
 
 /// A **business day** is any calendar day that is neither weekend nor in `holidays`.
@@ -32,7 +29,11 @@ pub fn roll_forward_to_business_day(mut d: NaiveDate, holidays: &HashSet<NaiveDa
 /// counting each business day until `n` have been seen (T+n style settlement).
 ///
 /// With an empty holiday set, weekends still make Sat/Sun non-business.
-pub fn add_business_days_after(start: NaiveDate, n: u32, holidays: &HashSet<NaiveDate>) -> NaiveDate {
+pub fn add_business_days_after(
+    start: NaiveDate,
+    n: u32,
+    holidays: &HashSet<NaiveDate>,
+) -> NaiveDate {
     if n == 0 {
         return roll_forward_to_business_day(start, holidays);
     }
@@ -41,7 +42,7 @@ pub fn add_business_days_after(start: NaiveDate, n: u32, holidays: &HashSet<Naiv
     while remaining > 0 {
         d += Duration::days(1);
         if is_business_day(d, holidays) {
-            remaining -= 1;
+            remaining = remaining.saturating_sub(1);
         }
     }
     d
