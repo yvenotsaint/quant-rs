@@ -116,6 +116,13 @@ impl HazardCurve {
     }
 }
 
+/// Hazard curve that reprices the quoted CDS spreads `(tenor, spread)`.
+///
+/// `discount` gives the continuously compounded zero rate for a time, not a discount factor.
+///
+/// # Errors
+/// `BootstrapFailed` with the tenor for which no hazard rate fits, for example because its
+/// spread or a zero rate up to it is NaN.
 pub fn bootstrap_hazard_from_cds(
     quotes: &[(f64, f64)],
     discount: impl Fn(f64) -> f64,
@@ -150,6 +157,7 @@ pub fn bootstrap_hazard_from_cds(
     HazardCurve::new(tenors, hazards)
 }
 
+/// Root of `f` between `lo` and `hi`. `None` without a sign change, or if `f` gives NaN.
 fn bisect<F: Fn(f64) -> f64>(
     f: F,
     mut lo: f64,
@@ -158,12 +166,16 @@ fn bisect<F: Fn(f64) -> f64>(
     max_iter: usize,
 ) -> Option<f64> {
     let mut flo = f(lo);
-    if flo * f(hi) > 0.0 {
+    let fhi = f(hi);
+    if flo.is_nan() || fhi.is_nan() || flo * fhi > 0.0 {
         return None;
     }
     for _ in 0..max_iter {
         let mid = 0.5 * (lo + hi);
         let fm = f(mid);
+        if fm.is_nan() {
+            return None;
+        }
         if fm.abs() < tol {
             return Some(mid);
         }
@@ -473,6 +485,38 @@ mod tests {
         assert!(h.hazards[0] > 0.0 && h.hazards[0] < 0.05);
         let pv = cds_pv(&h, |_t| 0.02, 0.01, 5.0, 0.40, 4);
         assert!(pv.abs() < 5e-4, "par CDS should price near zero: {pv}");
+    }
+
+    #[test]
+    fn bootstrap_rejects_nan() {
+        let failed_tenor =
+            |quotes: &[(f64, f64)], rate: fn(f64) -> f64| match bootstrap_hazard_from_cds(
+                quotes, rate, 0.40, 4,
+            ) {
+                Err(CreditError::BootstrapFailed(tenor)) => tenor,
+                other => panic!("expected a failed bootstrap, got {other:?}"),
+            };
+        let nan_after_three_years = |t: f64| if t > 3.0 { f64::NAN } else { 0.02 };
+        let quotes = [(1.0, 0.01), (5.0, 0.01)];
+        assert_eq!(failed_tenor(&quotes, nan_after_three_years), 5.0);
+        assert_eq!(failed_tenor(&quotes, |_| f64::NAN), 1.0);
+        assert_eq!(failed_tenor(&[(1.0, 0.01), (5.0, f64::NAN)], |_| 0.02), 5.0);
+        assert!(failed_tenor(&[(f64::NAN, 0.01)], |_| 0.02).is_nan());
+        assert!(bootstrap_hazard_from_cds(&quotes, |_| 0.02, f64::NAN, 4).is_err());
+    }
+
+    #[test]
+    fn bisect_rejects_nan_inside_the_bracket() {
+        let f = |x: f64| {
+            if x < 0.3 {
+                -1.0
+            } else if x < 0.9 {
+                f64::NAN
+            } else {
+                1.0
+            }
+        };
+        assert_eq!(bisect(f, 0.0, 1.0, 1e-10, 200), None);
     }
 
     #[test]

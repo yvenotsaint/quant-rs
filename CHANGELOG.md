@@ -5,6 +5,7 @@ All notable changes to `quant-rs` are documented in this file.
 ## [Unreleased]
 
 ### Fixed
+- **`quant-credit`:** `bootstrap_hazard_from_cds` returns `CreditError::BootstrapFailed` when a tenor, spread, recovery or zero rate is NaN. It used to return a hazard rate of 5.0 (500%) for that tenor.
 - **`quant-credit`:** missing input gives NaN instead of a panic. No other result changes.
   - This covers a `HazardCurve` with fewer hazard rates than tenors, a defaulted name without a notional, and default times without idiosyncratic factors.
 
