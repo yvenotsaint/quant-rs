@@ -1,14 +1,21 @@
 //! SSVI full-surface calibration.
 //!
-//! Multi-expiry SSVI calibration: independent per-expiry SVI fits fix
+//! Multi-expiry SSVI calibration: independent per-expiry SSVI fits fix
 //! theta and rho, a joint differential-evolution fit determines the SSVI
 //! power-law (eta, lambda), a butterfly-arbitrage screen and a necessary
 //! calendar-arbitrage screen guard the result, and the SSVI-to-Dupire
 //! local vol pipeline rounds it out.
 
 use crate::de::{differential_evolution, DiffEvolConfig};
-use crate::svi_calib::{calibrate_svi, SviCalibInput};
+use crate::nelder_mead::{count, minimize, Vertex};
 use crate::{local_vol::LocalVolSurface, ssvi::Ssvi, SurfaceError, VolSurface};
+
+/// Search region of the SSVI power law.
+const ETA_BOUNDS: (f64, f64) = (0.001, 5.0);
+const LAMBDA_BOUNDS: (f64, f64) = (0.0, 1.0);
+
+/// Improvements of the squared vol error below this are negligible.
+const SETTLED_COST: f64 = 1e-12;
 
 /// Per-expiry intermediate fit retained for the joint (eta, lambda) stage.
 struct SliceFit {
@@ -22,9 +29,8 @@ struct SliceFit {
 /// Calibrate a full SSVI surface across multiple expiries.
 ///
 /// Two stages:
-/// 1. Each expiry is fit independently with raw-SVI Nelder-Mead
-///    (`calibrate_svi`) and converted to an SSVI slice, giving per-expiry
-///    theta and rho.
+/// 1. Each expiry is fit independently with a single SSVI slice (theta, rho
+///    and a free phi), giving per-expiry theta and rho.
 /// 2. The SSVI power-law parameters eta and lambda (phi(theta) =
 ///    eta * theta^(-lambda)) are fit jointly across every
 ///    (expiry, strike, market vol) triple by differential evolution,
@@ -99,27 +105,59 @@ impl SliceFit {
     }
 }
 
-/// Stage 1: fit one expiry with raw SVI and convert it to theta and rho.
-fn fit_slice(
-    expiry: f64,
-    forward: f64,
-    vols: &[(f64, f64)],
-) -> Result<SliceFit, SurfaceError> {
-    let input = SviCalibInput {
+/// Stage 1: fit theta, rho and a free phi to the quotes of one expiry.
+///
+/// Raw SVI is not used here: its five parameters are nearly degenerate, so an accurate fit can
+/// still have a rho far from the smile's.
+fn fit_slice(expiry: f64, forward: f64, vols: &[(f64, f64)]) -> Result<SliceFit, SurfaceError> {
+    if vols.is_empty() || expiry <= 0.0 {
+        return Err(SurfaceError::CalibrationFailed(
+            "need market data and positive expiry".into(),
+        ));
+    }
+    let slice = |[ln_theta, atanh_rho, ln_phi]: [f64; 3]| Ssvi {
+        theta: ln_theta.exp(),
+        phi: ln_phi.exp(),
+        rho: atanh_rho.tanh(),
+        eta: 0.0,
+        lambda: 0.0,
         forward,
         expiry,
-        market_vols: vols.to_vec(),
     };
-    let result = calibrate_svi(&input)?;
-    let theta = result.a + result.b * result.sigma * (1.0 + result.rho * result.rho).sqrt();
+    let squared_error = |x: [f64; 3]| -> f64 {
+        let ssvi = slice(x);
+        vols.iter()
+            .map(|&(k, v)| (ssvi.implied_vol(k, expiry) - v).powi(2))
+            .sum()
+    };
 
+    let mean_variance = vols.iter().map(|&(_, v)| v * v * expiry).sum::<f64>() / count(vols);
+    let ln_theta = mean_variance.max(1e-12).ln();
+    let mut start = [ln_theta, 0.0, -0.5 * ln_theta];
+    // Restarting from the best point rebuilds a simplex that collapsed too early.
+    for _ in 0..3 {
+        let [t, r, p] = start;
+        let simplex = [start, [t + 0.2, r, p], [t, r + 0.5, p], [t, r, p + 0.5]];
+        start = minimize(simplex, |x| x, squared_error, 500)
+            .ok_or_else(|| SurfaceError::CalibrationFailed("empty simplex".into()))?
+            .x;
+    }
+
+    let fitted = slice(start);
     Ok(SliceFit {
         expiry,
         forward,
-        theta: theta.max(1e-12),
-        rho: result.rho.clamp(-0.9999, 0.9999),
-        vols: input.market_vols,
+        theta: fitted.theta.max(1e-12),
+        rho: fitted.rho.clamp(-0.9999, 0.9999),
+        vols: vols.to_vec(),
     })
+}
+
+/// Reflect `x` back into the bounds. Clamping would flatten a simplex against the edge.
+fn mirror(x: f64, (lo, hi): (f64, f64)) -> f64 {
+    let x = if x < lo { 2.0 * lo - x } else { x };
+    let x = if x > hi { 2.0 * hi - x } else { x };
+    x.clamp(lo, hi)
 }
 
 /// Necessary (but not sufficient) calendar-arbitrage screen, valid
@@ -154,10 +192,7 @@ fn fit_power_law(slices: &[SliceFit]) -> Result<(f64, f64), SurfaceError> {
         ..Default::default()
     };
     let tol = config.tol;
-    let squared_error = |params: &[f64]| {
-        let &[eta, lambda] = params else {
-            return f64::NAN;
-        };
+    let squared_error = |[eta, lambda]: [f64; 2]| -> f64 {
         slices
             .iter()
             .map(|s| {
@@ -169,16 +204,55 @@ fn fit_power_law(slices: &[SliceFit]) -> Result<(f64, f64), SurfaceError> {
             })
             .sum()
     };
-    let fitted = differential_evolution(squared_error, &[(0.001, 5.0), (0.0, 1.0)], config)?;
+    let objective = |params: &[f64]| match params {
+        &[eta, lambda] => squared_error([eta, lambda]),
+        _ => f64::NAN,
+    };
+    let fitted = differential_evolution(objective, &[ETA_BOUNDS, LAMBDA_BOUNDS], config)?;
 
+    // The optimizer converges when its members agree on (eta, lambda). They never do if many
+    // pairs give the same surface, as with one expiry, so a settled polish counts as well.
     match fitted.params.as_slice() {
-        &[eta, lambda] if fitted.converged => Ok((eta, lambda)),
-        _ => Err(SurfaceError::DidNotConverge {
-            generations: fitted.generations,
-            tol,
-            fitness: fitted.fitness,
-        }),
+        &[eta, lambda] => {
+            let (best, settled) = polish([eta, lambda], squared_error);
+            (fitted.converged || settled).then_some(best)
+        }
+        _ => None,
     }
+    .ok_or(SurfaceError::DidNotConverge {
+        generations: fitted.generations,
+        tol,
+        fitness: fitted.fitness,
+    })
+}
+
+/// Finish the search from the point where differential evolution stopped, which can be
+/// a little short of the minimum. The result is never worse than `start`.
+///
+/// Restarts until that no longer improves the fit, and also returns whether it got that far.
+fn polish(start: [f64; 2], cost: impl Fn([f64; 2]) -> f64) -> ((f64, f64), bool) {
+    let project =
+        |[eta, lambda]: [f64; 2]| [mirror(eta, ETA_BOUNDS), mirror(lambda, LAMBDA_BOUNDS)];
+    let mut best = Vertex {
+        x: start,
+        cost: cost(start),
+    };
+    let mut settled = false;
+    for _ in 0..20 {
+        let [eta, lambda] = best.x;
+        // Step towards the inside of the region, so that the simplex is not flat at a bound.
+        let eta_step = if eta > 1.0 { -0.1 * eta } else { 0.1 * eta };
+        let lambda_step = if lambda > 0.5 { -0.05 } else { 0.05 };
+        let simplex = [best.x, [eta + eta_step, lambda], [eta, lambda + lambda_step]];
+        let next = minimize(simplex, project, &cost, 500).unwrap_or(best);
+        settled = best.cost - next.cost <= 1e-6 * next.cost + SETTLED_COST;
+        best = next;
+        if settled {
+            break;
+        }
+    }
+    let [eta, lambda] = best.x;
+    ((eta, lambda), settled)
 }
 
 /// Per-slice butterfly-arbitrage screen (Gatheral-Jacquier 2014,
@@ -288,10 +362,7 @@ mod tests {
     #[test]
     fn joint_fit_recovers_power_law_eta_lambda() {
         let forward = 100.0_f64;
-        // Flat-skew (rho = 0) power-law surface: with surface skew present,
-        // the per-slice SVI stage misattributes skew to rho on SVI's
-        // near-degenerate parameter manifold and the joint stage inherits
-        // that bias; rho = 0 keeps stage 1 well-conditioned.
+        // Surfaces with skew are covered by `skewed_surfaces_are_recovered`.
         let (true_eta, true_lambda, true_rho) = (1.2_f64, 0.5_f64, 0.0_f64);
         let expiries = vec![0.25, 0.5, 1.0, 2.0];
         let market_vols = ssvi_market_data(&expiries, forward, true_eta, true_lambda, true_rho);
@@ -313,6 +384,67 @@ mod tests {
             );
             assert!(s.theta > 0.0 && s.phi >= 0.0);
         }
+    }
+
+    /// Every parameter and every quote of an exact surface comes back.
+    fn assert_recovers(expiries: &[f64], eta: f64, lambda: f64, rho: f64) {
+        let market_vols = ssvi_market_data(expiries, 100.0, eta, lambda, rho);
+        let forwards = vec![100.0; expiries.len()];
+        let slices = calibrate_ssvi_surface(expiries, &market_vols, &forwards).unwrap();
+        for (slice, (t, quotes)) in slices.iter().zip(&market_vols) {
+            assert!(
+                (slice.theta / (0.04 * t) - 1.0).abs() < 1e-5,
+                "rho {rho}, expiry {t}: theta {}",
+                slice.theta
+            );
+            assert!(
+                (slice.rho - rho).abs() < 1e-4,
+                "rho {rho}, expiry {t}: got {}",
+                slice.rho
+            );
+            for &(strike, vol) in quotes {
+                let fitted = slice.implied_vol(strike, *t);
+                assert!(
+                    (fitted - vol).abs() < 1e-5,
+                    "rho {rho}, expiry {t}, strike {strike}: {fitted} for {vol}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn skewed_surfaces_are_recovered() {
+        for rho in [-0.9, -0.7, -0.5, -0.3, 0.0, 0.3, 0.5] {
+            assert_recovers(&[0.25, 0.5, 1.0], 0.8, 0.4, rho);
+        }
+    }
+
+    #[test]
+    fn power_law_near_the_edge_of_its_range_is_recovered() {
+        assert_recovers(&[0.5, 1.0], 4.95, 0.01, -0.3);
+    }
+
+    /// One expiry cannot tell eta from lambda, but the surface itself is well defined.
+    #[test]
+    fn single_expiry_is_recovered() {
+        for i in 1..40 {
+            let expiry = 0.05 * f64::from(i);
+            assert_recovers(&[expiry], 0.5 + 0.03 * f64::from(i), 0.3, -0.4);
+        }
+    }
+
+    #[test]
+    fn mirror_reflects_into_the_bounds() {
+        assert_eq!(mirror(-0.25, (0.0, 1.0)), 0.25);
+        assert_eq!(mirror(1.25, (0.0, 1.0)), 0.75);
+        assert_eq!(mirror(0.5, (0.0, 1.0)), 0.5);
+        assert_eq!(mirror(7.0, (0.0, 1.0)), 0.0);
+    }
+
+    #[test]
+    fn missing_quotes_or_expiry_is_an_error() {
+        assert!(fit_slice(1.0, 100.0, &[]).is_err());
+        assert!(fit_slice(0.0, 100.0, &[(100.0, 0.2)]).is_err());
     }
 
     #[test]
