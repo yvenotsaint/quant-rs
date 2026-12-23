@@ -8,6 +8,7 @@ All notable changes to `quant-rs` are documented in this file.
 - **`quant-math`:** `bisect` and `brent` return `MathError::Domain` when the function gives NaN. They could previously return a number that was not a root.
 
 ### Fixed
+- **`quant-curves`:** the `PIECEWISE_LOG_LINEAR` snapshot curve holds the zero rate flat outside its pillars, as `PiecewiseYieldCurve` does. It held the discount factor instead, so a flat 15% curve starting at 0.25 years gave 375% at 0.01 years. Rates between pillars are unchanged.
 - **`quant-curves`:** a curve with a single pillar applies that pillar's rate at every tenor. It returned 0% (5% for a hand-built log-linear curve), so nothing was discounted. This also covers cross-currency basis curves and tenor projections.
 - **`quant-engines`:** `FdBlackScholesBarrierEngine` priced on a grid far too coarse because of misplaced arguments. It now agrees with the closed form within its monitoring and grid error.
 - **`quant-engines`:** `FdBlackScholesBarrierEngine` includes the rebate, which it ignored before, and rejects a negative one.

@@ -13,6 +13,7 @@ use crate::{interpolate_pillars, Curve, CurveError, FlatCurve};
 pub enum RateCurveForStrp {
     Flat(FlatCurve),
     PiecewiseLinear { tenors: Vec<f64>, rates: Vec<f64> },
+    /// Log-linear in the discount factor between pillars, flat in the zero rate outside them.
     PiecewiseLogLinear { tenors: Vec<f64>, rates: Vec<f64> },
     Cubic(CubicZeroCurve),
     MonotoneConvex(MonotoneConvexCurve),
@@ -37,9 +38,15 @@ impl RateCurveForStrp {
                 interpolate_pillars(tenors, rates, t).unwrap_or(0.0)
             }
             Self::PiecewiseLogLinear { tenors, rates } => {
-                let ln_dfs: Vec<f64> = tenors.iter().zip(rates.iter()).map(|(ti, ri)| -ri * ti).collect();
-                let ln_df_t = linear_interp(tenors, &ln_dfs, t).unwrap_or(-0.05 * t);
-                -ln_df_t / t
+                rate_outside_pillars(tenors, rates, t).unwrap_or_else(|| {
+                    let ln_dfs: Vec<f64> = tenors
+                        .iter()
+                        .zip(rates.iter())
+                        .map(|(ti, ri)| -ri * ti)
+                        .collect();
+                    let ln_df_t = linear_interp(tenors, &ln_dfs, t).unwrap_or(-0.05 * t);
+                    -ln_df_t / t
+                })
             }
             Self::Cubic(c) => c.zero_rate(t),
             Self::MonotoneConvex(c) => c.zero_rate(t),
@@ -83,6 +90,22 @@ impl RateCurveForStrp {
             }
         }
     }
+}
+
+/// The rate of the first or last pillar if `t` lies strictly beyond it.
+///
+/// `None` inside the pillars, at a NaN time, or if a pillar lacks its rate.
+fn rate_outside_pillars(tenors: &[f64], rates: &[f64], t: f64) -> Option<f64> {
+    if rates.len() < tenors.len() {
+        return None;
+    }
+    let mut pillars = tenors.iter().zip(rates);
+    let (&first, &first_rate) = pillars.next()?;
+    if t < first {
+        return Some(first_rate);
+    }
+    let (&last, &last_rate) = pillars.next_back()?;
+    (t > last).then_some(last_rate)
 }
 
 /// Build a rate curve from a `curves.curve_snapshot`-style
