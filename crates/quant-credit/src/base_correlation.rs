@@ -11,7 +11,7 @@
 //! the base correlation at each detachment by inverting the Gaussian
 //! copula CDO pricer.
 
-use crate::cdo::cdo_tranche_pv;
+use crate::cdo::{cdo_tranche_pv, tranche_legs};
 use crate::HazardCurve;
 
 /// Configuration for base correlation calibration.
@@ -61,7 +61,8 @@ pub struct BaseCorrelationPoint {
 /// that reprices the equity tranche to match the market quote.
 ///
 /// Returns a vector of (detachment, base_correlation) pairs sorted by
-/// detachment.
+/// detachment. A correlation is NaN if a name that defaults has no entry in
+/// `notionals`, or if a curve lacks a hazard rate.
 pub fn calibrate_base_correlations(
     names: &[HazardCurve],
     notionals: &[f64],
@@ -72,6 +73,22 @@ pub fn calibrate_base_correlations(
     premium_frequency: usize,
     config: &BaseCorrelationConfig,
 ) -> Vec<BaseCorrelationPoint> {
+    // Legs of the equity tranche [0, detachment] at correlation `rho`
+    let equity_legs = |rho: f64, detachment: f64| {
+        tranche_legs(
+            names,
+            notionals,
+            rho,
+            0.0,
+            detachment,
+            maturity,
+            discount,
+            recovery,
+            premium_frequency,
+            config.n_paths,
+            config.seed,
+        )
+    };
     let mut results: Vec<BaseCorrelationPoint> = Vec::new();
 
     let mut sorted_quotes: Vec<&TrancheQuote> = quotes.iter().collect();
@@ -79,39 +96,18 @@ pub fn calibrate_base_correlations(
 
     for quote in sorted_quotes {
         // For mezzanine [A, B] (A > 0), subtract the already-calibrated equity tranche [0, A]
-        let (prot_a, prem_a) = if quote.attachment > 1e-12 && !results.is_empty() {
+        let lower_legs = if quote.attachment > 1e-12 && !results.is_empty() {
             let rho_a = interpolate_bc(&results, quote.attachment);
-            cdo_tranche_pv(
-                names,
-                notionals,
-                rho_a,
-                0.0,
-                quote.attachment,
-                maturity,
-                discount,
-                recovery,
-                premium_frequency,
-                config.n_paths,
-                config.seed,
-            )
+            equity_legs(rho_a, quote.attachment)
         } else {
-            (0.0, 0.0)
+            Some((0.0, 0.0))
         };
-        let tranche_size = (quote.detachment - quote.attachment).max(1e-12);
-        let rho = solve_equity_correlation(
-            names,
-            notionals,
-            quote.detachment,
-            quote.market_upfront_frac,
-            tranche_size,
-            prot_a,
-            prem_a,
-            maturity,
-            discount,
-            recovery,
-            premium_frequency,
-            config,
-        );
+        let rho = lower_legs
+            .and_then(|legs| {
+                let upper_legs = |rho| equity_legs(rho, quote.detachment);
+                solve_equity_correlation(quote, legs, upper_legs, config)
+            })
+            .unwrap_or(f64::NAN);
         results.push(BaseCorrelationPoint {
             detachment: quote.detachment,
             base_correlation: rho,
@@ -122,56 +118,38 @@ pub fn calibrate_base_correlations(
     results
 }
 
-/// Solve for the base correlation at `detachment` that reprices tranche `[A, detachment]`
-/// (using pre-computed `[0, A]` legs `prot_a, prem_a`) to match `target_upfront`.
-#[allow(clippy::too_many_arguments)]
+/// Solve for the correlation of the equity tranche `[0, B]` that reprices the quoted tranche
+/// `[A, B]`, given the legs of `[0, A]` and a function for the legs of `[0, B]`.
+///
+/// `None` if a notional or a hazard rate is missing.
 fn solve_equity_correlation(
-    names: &[HazardCurve],
-    notionals: &[f64],
-    detachment: f64,
-    target_upfront: f64,
-    tranche_size: f64,
-    prot_a: f64,
-    prem_a: f64,
-    maturity: f64,
-    discount: impl Fn(f64) -> f64 + Copy,
-    recovery: f64,
-    premium_frequency: usize,
+    quote: &TrancheQuote,
+    (prot_a, prem_a): (f64, f64),
+    upper_legs: impl Fn(f64) -> Option<(f64, f64)>,
     config: &BaseCorrelationConfig,
-) -> f64 {
+) -> Option<f64> {
+    let tranche_size = (quote.detachment - quote.attachment).max(1e-12);
     let mut lo = 0.01;
     let mut hi = 0.99;
 
     for _ in 0..config.max_iter {
         let mid = 0.5 * (lo + hi);
-        let (prot_b, prem_b) = cdo_tranche_pv(
-            names,
-            notionals,
-            mid,
-            0.0,
-            detachment,
-            maturity,
-            discount,
-            recovery,
-            premium_frequency,
-            config.n_paths,
-            config.seed,
-        );
+        let (prot_b, prem_b) = upper_legs(mid)?;
         let prot = prot_b - prot_a;
         let prem = prem_b - prem_a;
         let model_upfront = (prot - config.running_spread * prem) / tranche_size;
 
-        if (model_upfront - target_upfront).abs() < config.tol {
-            return mid;
+        if (model_upfront - quote.market_upfront_frac).abs() < config.tol {
+            return Some(mid);
         }
-        if model_upfront > target_upfront {
+        if model_upfront > quote.market_upfront_frac {
             lo = mid;
         } else {
             hi = mid;
         }
     }
 
-    0.5 * (lo + hi)
+    Some(0.5 * (lo + hi))
 }
 
 /// Price a mezzanine tranche [attachment, detachment] using base
@@ -249,14 +227,14 @@ fn interpolate_bc(curve: &[BaseCorrelationPoint], detachment: f64) -> f64 {
     if detachment >= last.detachment {
         return last.base_correlation;
     }
-    for i in 0..curve.len() - 1 {
-        if detachment >= curve[i].detachment && detachment <= curve[i + 1].detachment {
-            let denom = curve[i + 1].detachment - curve[i].detachment;
+    for (left, right) in curve.iter().zip(curve.iter().skip(1)) {
+        if detachment >= left.detachment && detachment <= right.detachment {
+            let denom = right.detachment - left.detachment;
             if denom.abs() < 1e-14 {
-                return curve[i].base_correlation;
+                return left.base_correlation;
             }
-            let t = (detachment - curve[i].detachment) / denom;
-            return curve[i].base_correlation * (1.0 - t) + curve[i + 1].base_correlation * t;
+            let t = (detachment - left.detachment) / denom;
+            return left.base_correlation * (1.0 - t) + right.base_correlation * t;
         }
     }
     last.base_correlation
@@ -269,6 +247,25 @@ mod tests {
     fn make_names(n: usize, hazard: f64) -> Vec<HazardCurve> {
         let h = HazardCurve::new(vec![10.0], vec![hazard]).unwrap();
         (0..n).map(|_| h.clone()).collect()
+    }
+
+    #[test]
+    fn missing_notional_gives_nan_correlation() {
+        let names = make_names(3, 0.5);
+        let quotes = [TrancheQuote {
+            attachment: 0.0,
+            detachment: 0.1,
+            market_upfront_frac: 0.0,
+        }];
+        let config = BaseCorrelationConfig {
+            n_paths: 100,
+            ..Default::default()
+        };
+        let discount = |t: f64| (-0.02 * t).exp();
+        let bc =
+            calibrate_base_correlations(&names, &[1.0], &quotes, 5.0, discount, 0.40, 4, &config);
+        assert_eq!(bc.len(), 1);
+        assert!(bc[0].base_correlation.is_nan());
     }
 
     #[test]

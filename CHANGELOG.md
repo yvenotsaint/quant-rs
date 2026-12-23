@@ -4,6 +4,10 @@ All notable changes to `quant-rs` are documented in this file.
 
 ## [Unreleased]
 
+### Fixed
+- **`quant-credit`:** missing input gives NaN instead of a panic. No other result changes.
+  - This covers a `HazardCurve` with fewer hazard rates than tenors, a defaulted name without a notional, and default times without idiosyncratic factors.
+
 ## [v0.5.0] - 2026-12-23
 
 A correctness release for `quant-surfaces`. `calibrate_ssvi_surface` and `calibrate_svi` give different, more accurate results for the same inputs. No public item was added, removed or changed, and the other crates have no code changes.

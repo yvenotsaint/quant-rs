@@ -3,7 +3,8 @@
 //! Computes protection-leg and premium-leg PV for a CDO tranche
 //! [attachment, detachment] using correlated default times.
 
-use crate::{gaussian_copula_default_times, HazardCurve};
+use crate::steps::{count_to_f64, step_numbers};
+use crate::{default_times, HazardCurve};
 use rand::SeedableRng;
 use rand_distr::Distribution;
 
@@ -21,6 +22,9 @@ use rand_distr::Distribution;
 /// `premium_frequency`: coupon payments per year.
 /// `n_paths`: number of MC paths.
 /// `seed`: RNG seed.
+///
+/// Both legs are NaN if a name that defaults has no entry in `notionals`, or if a curve lacks
+/// a hazard rate.
 pub fn cdo_tranche_pv(
     names: &[HazardCurve],
     notionals: &[f64],
@@ -34,30 +38,63 @@ pub fn cdo_tranche_pv(
     n_paths: usize,
     seed: u64,
 ) -> (f64, f64) {
+    tranche_legs(
+        names,
+        notionals,
+        rho,
+        attachment,
+        detachment,
+        maturity,
+        discount,
+        recovery,
+        premium_frequency,
+        n_paths,
+        seed,
+    )
+    .unwrap_or((f64::NAN, f64::NAN))
+}
+
+/// The legs of [`cdo_tranche_pv`], or `None` if a notional or a hazard rate is missing.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn tranche_legs(
+    names: &[HazardCurve],
+    notionals: &[f64],
+    rho: f64,
+    attachment: f64,
+    detachment: f64,
+    maturity: f64,
+    discount: impl Fn(f64) -> f64 + Copy,
+    recovery: f64,
+    premium_frequency: usize,
+    n_paths: usize,
+    seed: u64,
+) -> Option<(f64, f64)> {
     let mut rng = rand::rngs::StdRng::seed_from_u64(seed);
-    let normal = rand_distr::Normal::new(0.0, 1.0).unwrap();
+    let normal = rand_distr::StandardNormal;
     let total_notional: f64 = notionals.iter().sum();
     let tranche_size = detachment - attachment;
 
     let mut prot_sum = 0.0;
     let mut prem_sum = 0.0;
-    let n_premium_steps = (maturity * premium_frequency as f64).round() as usize;
-    let dt = 1.0 / premium_frequency as f64;
+    let frequency = count_to_f64(premium_frequency);
+    let n_premium_steps = (maturity * frequency).round();
+    let dt = 1.0 / frequency;
 
     for _ in 0..n_paths {
         let m: f64 = normal.sample(&mut rng);
         let idio: Vec<f64> = names.iter().map(|_| normal.sample(&mut rng)).collect();
-        let default_times = gaussian_copula_default_times(names, rho, m, &idio, maturity * 5.0);
+        let times: Vec<f64> =
+            default_times(names, rho, m, &idio, maturity * 5.0).collect::<Option<_>>()?;
 
         let tranche_loss_schedule = compute_tranche_loss_schedule(
-            &default_times,
+            &times,
             notionals,
             total_notional,
             attachment,
             detachment,
             recovery,
             maturity,
-        );
+        )?;
 
         // Protection leg: discounted incremental tranche losses
         let mut prot_path = 0.0;
@@ -73,8 +110,8 @@ pub fn cdo_tranche_pv(
 
         // Premium leg: annuity times remaining tranche notional
         let mut prem_path = 0.0;
-        for k in 1..=n_premium_steps {
-            let t = k as f64 * dt;
+        for k in step_numbers(n_premium_steps) {
+            let t = k * dt;
             let loss_at_t = tranche_loss_at_time(&tranche_loss_schedule, t);
             let remaining = (tranche_size - loss_at_t).max(0.0);
             prem_path += dt * remaining * discount(t);
@@ -82,7 +119,8 @@ pub fn cdo_tranche_pv(
         prem_sum += prem_path;
     }
 
-    (prot_sum / n_paths as f64, prem_sum / n_paths as f64)
+    let paths = count_to_f64(n_paths);
+    Some((prot_sum / paths, prem_sum / paths))
 }
 
 /// Expected tranche loss given a vector of portfolio losses.
@@ -91,20 +129,18 @@ pub fn cdo_expected_tranche_loss(
     attachment: f64,
     detachment: f64,
 ) -> f64 {
-    let n = portfolio_losses.len() as f64;
+    let n = count_to_f64(portfolio_losses.len());
     if n == 0.0 {
         return 0.0;
     }
     portfolio_losses
         .iter()
-        .map(|&loss| {
-            let tl = (loss - attachment).max(0.0).min(detachment - attachment);
-            tl
-        })
+        .map(|&loss| (loss - attachment).max(0.0).min(detachment - attachment))
         .sum::<f64>()
         / n
 }
 
+/// `(time, tranche loss)` after each default, or `None` if a defaulted name has no notional.
 fn compute_tranche_loss_schedule(
     default_times: &[f64],
     notionals: &[f64],
@@ -113,7 +149,7 @@ fn compute_tranche_loss_schedule(
     detachment: f64,
     recovery: f64,
     max_t: f64,
-) -> Vec<(f64, f64)> {
+) -> Option<Vec<(f64, f64)>> {
     let mut events: Vec<(f64, usize)> = default_times
         .iter()
         .enumerate()
@@ -126,7 +162,7 @@ fn compute_tranche_loss_schedule(
     let mut schedule = vec![(0.0, 0.0)];
 
     for (t, name_idx) in events {
-        let lgd = (1.0 - recovery) * notionals[name_idx];
+        let lgd = (1.0 - recovery) * notionals.get(name_idx)?;
         cum_loss += lgd;
         let loss_frac = cum_loss / total_notional;
         let tranche_loss = (loss_frac - attachment)
@@ -134,7 +170,7 @@ fn compute_tranche_loss_schedule(
             .min(detachment - attachment);
         schedule.push((t, tranche_loss));
     }
-    schedule
+    Some(schedule)
 }
 
 fn tranche_loss_at_time(schedule: &[(f64, f64)], t: f64) -> f64 {
@@ -153,6 +189,7 @@ fn tranche_loss_at_time(schedule: &[(f64, f64)], t: f64) -> f64 {
 /// matching QuantLib's `GaussianLHPLossModel` (zero MC noise, microsecond speed).
 ///
 /// Returns `(protection_leg_pv, premium_leg_annuity)` for tranche `[attachment, detachment]`.
+/// Both are NaN if the curve lacks a hazard rate.
 #[allow(clippy::too_many_arguments)]
 pub fn cdo_tranche_pv_lhp(
     hazard: &HazardCurve,
@@ -174,17 +211,17 @@ pub fn cdo_tranche_pv_lhp(
     let sqrt_1mr = (1.0 - rho_c).sqrt();
 
     // 64-point midpoint quadrature over M in [-6.5, 6.5] (accuracy < 1e-10)
-    const N_QUAD: usize = 64;
+    const N_QUAD: f64 = 64.0;
     const M_MAX: f64 = 6.5;
-    let dm = (2.0 * M_MAX) / N_QUAD as f64;
+    let dm = (2.0 * M_MAX) / N_QUAD;
     let inv_sqrt_2pi = 1.0 / (2.0 * std::f64::consts::PI).sqrt();
 
     let expected_tranche_loss = |t: f64| -> f64 {
         let pd = (1.0 - hazard.survival(t)).clamp(1e-15, 1.0 - 1e-15);
         let c_t = crate::inv_norm_cdf(pd);
         let mut etl = 0.0;
-        for q in 0..N_QUAD {
-            let m = -M_MAX + (q as f64 + 0.5) * dm;
+        for q in step_numbers(N_QUAD) {
+            let m = -M_MAX + ((q - 1.0) + 0.5) * dm;
             let weight = (-0.5 * m * m).exp() * inv_sqrt_2pi * dm;
             let cond_pd = crate::norm_cdf((c_t - sqrt_rho * m) / sqrt_1mr);
             let port_loss = lgd * cond_pd;
@@ -194,16 +231,19 @@ pub fn cdo_tranche_pv_lhp(
         etl
     };
 
-    let freq = premium_frequency.max(1);
-    let n_steps = ((maturity * freq as f64).round() as usize).max(1);
-    let dt = maturity / n_steps as f64;
+    let freq = count_to_f64(premium_frequency.max(1));
+    let n_steps = (maturity * freq).round().max(1.0);
+    let dt = maturity / n_steps;
+    if hazard.try_survival(n_steps * dt).is_none() {
+        return (f64::NAN, f64::NAN);
+    }
 
     let mut prot_pv = 0.0;
     let mut prem_ann = 0.0;
     let mut prev_etl = 0.0;
-    for k in 1..=n_steps {
-        let t_prev = (k - 1) as f64 * dt;
-        let t_curr = k as f64 * dt;
+    for k in step_numbers(n_steps) {
+        let t_prev = (k - 1.0) * dt;
+        let t_curr = k * dt;
         let t_mid = 0.5 * (t_prev + t_curr);
         let etl = expected_tranche_loss(t_curr);
         let delta_etl = (etl - prev_etl).max(0.0);
@@ -283,6 +323,26 @@ mod tests {
             prot_low > prot_high,
             "lower tranche [{prot_low}] should have higher protection than upper [{prot_high}]"
         );
+    }
+
+    #[test]
+    fn missing_notional_is_nan() {
+        let names = make_names(3, 0.5);
+        let discount = |t: f64| (-0.02 * t).exp();
+        let (prot, prem) = cdo_tranche_pv(
+            &names,
+            &[1.0],
+            0.3,
+            0.0,
+            1.0,
+            5.0,
+            discount,
+            0.40,
+            4,
+            100,
+            42,
+        );
+        assert!(prot.is_nan() && prem.is_nan());
     }
 
     #[test]
