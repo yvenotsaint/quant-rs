@@ -5,6 +5,39 @@
 //! `Settings::instance().evaluationDate` and mutable `Observer`/`Observable` graph.
 
 #![forbid(unsafe_code)]
+// CR-RUST-STD lock: these lints have zero findings, so production code may never regress.
+// Kept here because the Cargo.toml table would bind the test targets too.
+#![deny(static_mut_refs, unreachable_pub)]
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::arithmetic_side_effects,
+        clippy::as_conversions,
+        clippy::await_holding_lock,
+        clippy::cognitive_complexity,
+        clippy::else_if_without_else,
+        clippy::expect_used,
+        clippy::float_cmp,
+        clippy::host_endian_bytes,
+        clippy::indexing_slicing,
+        clippy::iter_over_hash_type,
+        clippy::large_futures,
+        clippy::large_stack_arrays,
+        clippy::let_underscore_future,
+        clippy::let_underscore_must_use,
+        clippy::mem_forget,
+        clippy::panic,
+        clippy::shadow_unrelated,
+        clippy::todo,
+        clippy::too_many_arguments,
+        clippy::too_many_lines,
+        clippy::unimplemented,
+        clippy::unreachable,
+        clippy::unwrap_used,
+        clippy::wildcard_enum_match_arm,
+        clippy::wildcard_imports,
+    )
+)]
 
 pub mod bump;
 pub mod context;
@@ -44,6 +77,29 @@ mod tests {
     fn assert_send_sync_clone<T: Send + Sync + Clone>() {}
 
     #[test]
+    fn roll_past_the_supported_dates_is_an_error() {
+        let base = MarketContext::new(NaiveDate::from_ymd_opt(2026, 6, 1).unwrap());
+        for days in [i64::MAX, i64::MIN, 200_000_000, -200_000_000, 1 << 40] {
+            let spec = BumpSpec::TimeRoll {
+                days,
+                roll_mode: RollMode::RollDownForward,
+            };
+            let rolled = base.apply_bump(&spec);
+            assert!(matches!(rolled, Err(MarketError::InvalidBump(_))), "{days}");
+        }
+    }
+
+    #[test]
+    fn correlation_without_its_entry_is_none() {
+        let mut matrix =
+            CorrelationMatrix::new(vec!["A".into(), "B".into()], vec![1.0, 0.5, 0.5, 1.0]).unwrap();
+        assert_eq!(matrix.get(0, 1), Some(0.5));
+        assert_eq!(matrix.get(0, 2), None);
+        matrix.values.truncate(3);
+        assert_eq!(matrix.get(1, 1), None);
+    }
+
+    #[test]
     fn market_context_is_send_sync_clone() {
         assert_send_sync_clone::<MarketContext>();
     }
@@ -74,7 +130,9 @@ mod tests {
             &spot_bumped.curve_arc(&CurveId::from("USD")).unwrap()
         ));
         assert!(Arc::ptr_eq(
-            &base.vol_surface_arc(&VolSurfaceId::from("SPX_VOL")).unwrap(),
+            &base
+                .vol_surface_arc(&VolSurfaceId::from("SPX_VOL"))
+                .unwrap(),
             &spot_bumped
                 .vol_surface_arc(&VolSurfaceId::from("SPX_VOL"))
                 .unwrap()
@@ -96,7 +154,13 @@ mod tests {
             &usd_bumped.curve_arc(&CurveId::from("EUR")).unwrap()
         ));
         assert!(
-            (usd_bumped.curve(&CurveId::from("USD")).unwrap().zero_rate(1.0) - 0.051).abs() < 1e-12
+            (usd_bumped
+                .curve(&CurveId::from("USD"))
+                .unwrap()
+                .zero_rate(1.0)
+                - 0.051)
+                .abs()
+                < 1e-12
         );
     }
 
@@ -125,7 +189,9 @@ mod tests {
                     usd_c.fetch_add(1, Ordering::SeqCst);
                     let r1 = q[&QuoteKey::from("usd:1y")];
                     let r5 = q[&QuoteKey::from("usd:5y")];
-                    Ok(Arc::new(ZeroCurve::new(vec![1.0, 5.0], vec![r1, r5]).unwrap()))
+                    Ok(Arc::new(
+                        ZeroCurve::new(vec![1.0, 5.0], vec![r1, r5]).unwrap(),
+                    ))
                 },
             )
             .add_curve_node(
@@ -136,7 +202,9 @@ mod tests {
                     eur_c.fetch_add(1, Ordering::SeqCst);
                     let r1 = q[&QuoteKey::from("eur:1y")];
                     let r5 = q[&QuoteKey::from("eur:5y")];
-                    Ok(Arc::new(ZeroCurve::new(vec![1.0, 5.0], vec![r1, r5]).unwrap()))
+                    Ok(Arc::new(
+                        ZeroCurve::new(vec![1.0, 5.0], vec![r1, r5]).unwrap(),
+                    ))
                 },
             )
             .add_curve_node(
@@ -247,8 +315,7 @@ mod tests {
     #[test]
     fn key_rate_bumps_sum_to_parallel_bump_for_linear_cashflow() {
         let d0 = NaiveDate::from_ymd_opt(2026, 6, 1).unwrap();
-        let base = MarketContext::new(d0)
-            .with_curve("USD", Arc::new(FlatCurve::new(0.05)));
+        let base = MarketContext::new(d0).with_curve("USD", Arc::new(FlatCurve::new(0.05)));
 
         let cfg = NumericalGreeksConfig {
             rate_bp: 1.0,
@@ -262,14 +329,15 @@ mod tests {
         };
 
         // Portfolio of zero-coupon cashflows at 1y, 2y, 3.5y, 5y
-        let res = compute_numerical_greeks(&base, &targets, &cfg, |ctx| -> Result<f64, MarketError> {
-            let c = ctx.curve(&CurveId::from("USD"))?;
-            Ok(100.0 * c.discount_factor(1.0)
-                + 100.0 * c.discount_factor(2.0)
-                + 100.0 * c.discount_factor(3.5)
-                + 100.0 * c.discount_factor(5.0))
-        })
-        .unwrap();
+        let res =
+            compute_numerical_greeks(&base, &targets, &cfg, |ctx| -> Result<f64, MarketError> {
+                let c = ctx.curve(&CurveId::from("USD"))?;
+                Ok(100.0 * c.discount_factor(1.0)
+                    + 100.0 * c.discount_factor(2.0)
+                    + 100.0 * c.discount_factor(3.5)
+                    + 100.0 * c.discount_factor(5.0))
+            })
+            .unwrap();
 
         let parallel = res.dv01.unwrap();
         let sum_krd: f64 = res.key_rate_dv01.iter().map(|(_, v)| *v).sum();
@@ -291,7 +359,10 @@ mod tests {
                 roll_mode: RollMode::RollDownForward,
             })
             .unwrap();
-        assert_eq!(rolled.valuation_date(), NaiveDate::from_ymd_opt(2027, 1, 1).unwrap());
+        assert_eq!(
+            rolled.valuation_date(),
+            NaiveDate::from_ymd_opt(2027, 1, 1).unwrap()
+        );
         let expected_df_1y = curve.discount_factor(2.0) / curve.discount_factor(1.0);
         let actual_df_1y = rolled
             .curve(&CurveId::from("USD"))

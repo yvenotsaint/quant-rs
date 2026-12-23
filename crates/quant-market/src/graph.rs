@@ -122,47 +122,46 @@ impl MarketGraph {
     }
 
     /// Kahn's topological sort of `curve_nodes`. Returns `Err(MarketError::CyclicDependency)` on cycles.
-    fn topo_sort_curves(&self) -> Result<Vec<CurveId>, MarketError> {
-        let mut in_degree: BTreeMap<CurveId, usize> = BTreeMap::new();
-        let mut dependents: BTreeMap<CurveId, Vec<CurveId>> = BTreeMap::new();
-
+    fn topo_sort_curves(&self) -> Result<Vec<(&CurveId, &CurveNode)>, MarketError> {
+        // How many dependencies of each curve are not in `order` yet.
+        let mut pending: BTreeMap<&CurveId, usize> = BTreeMap::new();
+        let mut dependents: BTreeMap<&CurveId, Vec<&CurveId>> = BTreeMap::new();
         for (id, node) in &self.curve_nodes {
-            in_degree.entry(id.clone()).or_insert(0);
-            for dep in &node.curve_deps {
-                if self.curve_nodes.contains_key(dep) {
-                    *in_degree.entry(id.clone()).or_insert(0) += 1;
-                    dependents
-                        .entry(dep.clone())
-                        .or_default()
-                        .push(id.clone());
-                }
+            let known = || {
+                node.curve_deps
+                    .iter()
+                    .filter(|dep| self.curve_nodes.contains_key(*dep))
+            };
+            pending.insert(id, known().count());
+            for dep in known() {
+                dependents.entry(dep).or_default().push(id);
             }
         }
 
-        let mut queue: VecDeque<CurveId> = in_degree
+        let mut queue: VecDeque<&CurveId> = pending
             .iter()
-            .filter_map(|(k, &deg)| if deg == 0 { Some(k.clone()) } else { None })
+            .filter(|(_, &count)| count == 0)
+            .map(|(&id, _)| id)
             .collect();
 
         let mut order = Vec::with_capacity(self.curve_nodes.len());
-        while let Some(curr) = queue.pop_front() {
-            order.push(curr.clone());
-            if let Some(children) = dependents.get(&curr) {
-                for child in children {
-                    let deg = in_degree.get_mut(child).unwrap();
-                    *deg -= 1;
-                    if *deg == 0 {
-                        queue.push_back(child.clone());
+        while let Some(id) = queue.pop_front() {
+            order.extend(self.curve_nodes.get_key_value(id));
+            for &child in dependents.get(id).into_iter().flatten() {
+                if let Some(count) = pending.get_mut(child) {
+                    *count = count.saturating_sub(1);
+                    if *count == 0 {
+                        queue.push_back(child);
                     }
                 }
             }
         }
 
         if order.len() != self.curve_nodes.len() {
-            let stuck: Vec<String> = in_degree
+            let stuck: Vec<&str> = pending
                 .into_iter()
-                .filter(|(_, d)| *d > 0)
-                .map(|(k, _)| k.0)
+                .filter(|(_, count)| *count > 0)
+                .map(|(id, _)| id.0.as_str())
                 .collect();
             return Err(MarketError::CyclicDependency(stuck.join(", ")));
         }
@@ -180,23 +179,20 @@ impl MarketGraph {
         for (pair, &rate) in &self.fx_rates {
             ctx = ctx.with_fx(pair.clone(), rate);
         }
-        for id in order {
-            let node = &self.curve_nodes[&id];
-            let curve = (node.builder)(&self.quotes, &ctx).map_err(|e| {
-                MarketError::BuildFailed {
+        for (id, node) in order {
+            let curve =
+                (node.builder)(&self.quotes, &ctx).map_err(|e| MarketError::BuildFailed {
                     node: id.0.clone(),
                     reason: e.to_string(),
-                }
-            })?;
-            ctx = ctx.with_curve(id, curve);
+                })?;
+            ctx = ctx.with_curve(id.clone(), curve);
         }
         for (id, node) in &self.surface_nodes {
-            let surface = (node.builder)(&self.quotes, &ctx).map_err(|e| {
-                MarketError::BuildFailed {
+            let surface =
+                (node.builder)(&self.quotes, &ctx).map_err(|e| MarketError::BuildFailed {
                     node: id.0.clone(),
                     reason: e.to_string(),
-                }
-            })?;
+                })?;
             ctx = ctx.with_vol_surface(id.clone(), surface);
         }
         Ok(ctx)
@@ -227,8 +223,7 @@ impl MarketGraph {
 
         // Propagate dirtiness through curve nodes in topological order.
         let mut dirty_curves = BTreeSet::new();
-        for id in &order {
-            let node = &self.curve_nodes[id];
+        for &(id, node) in &order {
             let touched_quote = node.quote_deps.iter().any(|q| dirty_quotes.contains(q));
             let touched_curve = node.curve_deps.iter().any(|c| dirty_curves.contains(c));
             if touched_quote || touched_curve {
@@ -238,16 +233,14 @@ impl MarketGraph {
 
         // Start from `base.clone()` so unaffected Arcs stay pointer-equal.
         let mut ctx = base.clone();
-        for id in order {
-            if dirty_curves.contains(&id) {
-                let node = &self.curve_nodes[&id];
-                let curve = (node.builder)(&bumped_quotes, &ctx).map_err(|e| {
-                    MarketError::BuildFailed {
+        for (id, node) in order {
+            if dirty_curves.contains(id) {
+                let curve =
+                    (node.builder)(&bumped_quotes, &ctx).map_err(|e| MarketError::BuildFailed {
                         node: id.0.clone(),
                         reason: e.to_string(),
-                    }
-                })?;
-                ctx = ctx.with_curve(id, curve);
+                    })?;
+                ctx = ctx.with_curve(id.clone(), curve);
             }
         }
 
@@ -255,12 +248,11 @@ impl MarketGraph {
             let touched_quote = node.quote_deps.iter().any(|q| dirty_quotes.contains(q));
             let touched_curve = node.curve_deps.iter().any(|c| dirty_curves.contains(c));
             if touched_quote || touched_curve {
-                let surface = (node.builder)(&bumped_quotes, &ctx).map_err(|e| {
-                    MarketError::BuildFailed {
+                let surface =
+                    (node.builder)(&bumped_quotes, &ctx).map_err(|e| MarketError::BuildFailed {
                         node: id.0.clone(),
                         reason: e.to_string(),
-                    }
-                })?;
+                    })?;
                 ctx = ctx.with_vol_surface(id.clone(), surface);
             }
         }
