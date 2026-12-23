@@ -5,6 +5,39 @@
 //! zero curve interpolated from tenor pillars.
 
 #![forbid(unsafe_code)]
+// CR-RUST-STD lock: these lints have zero findings, so production code may never regress.
+// Kept here because the Cargo.toml table would bind the test targets too.
+#![deny(static_mut_refs, unreachable_pub)]
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::arithmetic_side_effects,
+        clippy::as_conversions,
+        clippy::await_holding_lock,
+        clippy::cognitive_complexity,
+        clippy::else_if_without_else,
+        clippy::expect_used,
+        clippy::float_cmp,
+        clippy::host_endian_bytes,
+        clippy::indexing_slicing,
+        clippy::iter_over_hash_type,
+        clippy::large_futures,
+        clippy::large_stack_arrays,
+        clippy::let_underscore_future,
+        clippy::let_underscore_must_use,
+        clippy::mem_forget,
+        clippy::panic,
+        clippy::shadow_unrelated,
+        clippy::todo,
+        clippy::too_many_arguments,
+        clippy::too_many_lines,
+        clippy::unimplemented,
+        clippy::unreachable,
+        clippy::unwrap_used,
+        clippy::wildcard_enum_match_arm,
+        clippy::wildcard_imports,
+    )
+)]
 
 pub mod bootstrap;
 pub mod conventions;
@@ -207,30 +240,37 @@ pub fn bootstrap_par_swap(swap_tenors: &[f64], par_rates: &[f64]) -> Result<Zero
     }
     let mut zeros: Vec<f64> = Vec::with_capacity(swap_tenors.len());
     let mut tenors: Vec<f64> = Vec::with_capacity(swap_tenors.len());
-    for (i, &t) in swap_tenors.iter().enumerate() {
-        let par = par_rates[i];
-        // Sum of annuity with so-far bootstrapped zeros.
-        let mut annuity = 0.0;
-        let mut prev_t = 0.0;
-        for j in 0..i {
-            let tau = swap_tenors[j] - prev_t;
-            annuity += tau * (-zeros[j] * swap_tenors[j]).exp();
-            prev_t = swap_tenors[j];
-        }
-        let tau_i = t - prev_t;
-        // Par-swap identity: par * (annuity + tau_i * DF_i) = 1 − DF_i
-        //                  ⇒ DF_i = (1 − par·annuity) / (1 + par·tau_i)
-        let df_i = (1.0 - par * annuity) / (1.0 + par * tau_i);
-        if df_i <= 0.0 {
-            return Err(CurveError::PillarMismatch(format!(
-                "bootstrap produced non-positive DF at tenor {t}"
-            )));
-        }
-        let z_i = -df_i.ln() / t;
-        zeros.push(z_i);
+    for (&t, &par) in swap_tenors.iter().zip(par_rates) {
+        let zero = par_swap_zero(t, par, tenors.iter().copied().zip(zeros.iter().copied()))?;
+        zeros.push(zero);
         tenors.push(t);
     }
     ZeroCurve::new(tenors, zeros)
+}
+
+/// Zero rate at `t` that prices the `par` swap at par, given the `(tenor, zero)` pillars before it.
+fn par_swap_zero(
+    t: f64,
+    par: f64,
+    prior: impl Iterator<Item = (f64, f64)>,
+) -> Result<f64, CurveError> {
+    let mut annuity = 0.0;
+    let mut prev_t = 0.0;
+    for (tenor, zero) in prior {
+        let tau = tenor - prev_t;
+        annuity += tau * (-zero * tenor).exp();
+        prev_t = tenor;
+    }
+    // Par-swap identity: par * (annuity + tau_i * DF_i) = 1 - DF_i
+    //                  ⇒ DF_i = (1 - par·annuity) / (1 + par·tau_i)
+    let tau_i = t - prev_t;
+    let df_i = (1.0 - par * annuity) / (1.0 + par * tau_i);
+    if df_i <= 0.0 {
+        return Err(CurveError::PillarMismatch(format!(
+            "bootstrap produced non-positive DF at tenor {t}"
+        )));
+    }
+    Ok(-df_i.ln() / t)
 }
 
 pub use strp_curve::{rate_curve_from_snapshot, RateCurveForStrp};

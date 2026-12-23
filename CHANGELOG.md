@@ -11,6 +11,7 @@ All notable changes to `quant-rs` are documented in this file.
 - **`quant-engines`:** `FdBlackScholesBarrierEngine` priced on a grid far too coarse because of misplaced arguments. It now agrees with the closed form within its monitoring and grid error.
 - **`quant-engines`:** `FdBlackScholesBarrierEngine` includes the rebate, which it ignored before, and rejects a negative one.
 - **`payoff-dsl`:** a memory counter near `u32::MAX` no longer overflows. It panicked in debug builds and wrapped to a wrong coupon in release builds.
+- **`quant-curves`:** `PiecewiseYieldCurve` gives NaN instead of panicking at a NaN time, or when a pillar lacks its discount factor.
 
 ## [v0.3.0] — 2026-12-20
 

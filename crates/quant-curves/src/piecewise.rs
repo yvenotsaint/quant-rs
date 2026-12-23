@@ -79,23 +79,15 @@ impl RateHelper {
                 start_years,
                 end_years,
                 rate,
-            } => {
-                let tau = (end_years - start_years).max(1e-12);
-                let df_s = proj_curve.discount_factor(start_years);
-                let df_e = proj_curve.discount_factor(end_years);
-                df_e * (1.0 + rate * tau) - df_s
-            }
+            } => forward_residual(proj_curve, start_years, end_years, rate),
             RateHelper::Futures {
                 start_years,
                 end_years,
                 price,
                 convexity_adj,
             } => {
-                let tau = (end_years - start_years).max(1e-12);
                 let fwd_rate = (100.0 - price) / 100.0 - convexity_adj;
-                let df_s = proj_curve.discount_factor(start_years);
-                let df_e = proj_curve.discount_factor(end_years);
-                df_e * (1.0 + fwd_rate * tau) - df_s
+                forward_residual(proj_curve, start_years, end_years, fwd_rate)
             }
             RateHelper::Ois {
                 tenor_years,
@@ -106,36 +98,56 @@ impl RateHelper {
                     let df = proj_curve.discount_factor(tenor_years);
                     df * (1.0 + par_rate * tenor_years) - 1.0
                 } else {
-                    par_swap_residual_dual(proj_curve, disc_curve, tenor_years, par_rate, pay_freq.max(1))
+                    par_swap_residual_dual(proj_curve, disc_curve, tenor_years, par_rate, pay_freq)
                 }
             }
             RateHelper::Swap {
                 tenor_years,
                 par_rate,
                 fixed_freq,
-            } => par_swap_residual_dual(proj_curve, disc_curve, tenor_years, par_rate, fixed_freq.max(1)),
+            } => par_swap_residual_dual(proj_curve, disc_curve, tenor_years, par_rate, fixed_freq),
             RateHelper::FixedRateBond {
                 tenor_years,
                 coupon_rate,
                 freq,
                 clean_price,
-            } => {
-                let f = freq.max(1);
-                let dt = 1.0 / f as f64;
-                let n = (tenor_years / dt).round().max(1.0) as usize;
-                let mut pv = 0.0;
-                let mut prev = 0.0;
-                for i in 1..=n {
-                    let t = if i == n { tenor_years } else { i as f64 * dt };
-                    let tau = t - prev;
-                    pv += 100.0 * coupon_rate * tau * disc_curve.discount_factor(t);
-                    prev = t;
-                }
-                pv += 100.0 * disc_curve.discount_factor(tenor_years);
-                (pv - clean_price) / 100.0
-            }
+            } => bond_residual(disc_curve, tenor_years, coupon_rate, freq, clean_price),
         }
     }
+}
+
+/// Payment times of a schedule with `freq` periods a year, the last one falling on `tenor_years`.
+fn payment_times(tenor_years: f64, freq: u32) -> impl Iterator<Item = f64> {
+    let dt = 1.0 / f64::from(freq.max(1));
+    let n = (tenor_years / dt).round().max(1.0);
+    std::iter::successors(Some(1.0_f64), |i| Some(i + 1.0))
+        .take_while(move |&i| i <= n)
+        .map(move |i| if i < n { i * dt } else { tenor_years })
+}
+
+fn forward_residual(proj_curve: &dyn Curve, start_years: f64, end_years: f64, rate: f64) -> f64 {
+    let tau = (end_years - start_years).max(1e-12);
+    let df_s = proj_curve.discount_factor(start_years);
+    let df_e = proj_curve.discount_factor(end_years);
+    df_e * (1.0 + rate * tau) - df_s
+}
+
+fn bond_residual(
+    disc_curve: &dyn Curve,
+    tenor_years: f64,
+    coupon_rate: f64,
+    freq: u32,
+    clean_price: f64,
+) -> f64 {
+    let mut pv = 0.0;
+    let mut prev = 0.0;
+    for t in payment_times(tenor_years, freq) {
+        let tau = t - prev;
+        pv += 100.0 * coupon_rate * tau * disc_curve.discount_factor(t);
+        prev = t;
+    }
+    pv += 100.0 * disc_curve.discount_factor(tenor_years);
+    (pv - clean_price) / 100.0
 }
 
 fn par_swap_residual_dual(
@@ -145,17 +157,10 @@ fn par_swap_residual_dual(
     par_rate: f64,
     freq: u32,
 ) -> f64 {
-    let dt = 1.0 / (freq as f64);
-    let n = (tenor_years / dt).round().max(1.0) as usize;
     let mut fixed_pv = 0.0;
     let mut float_pv = 0.0;
     let mut prev = 0.0;
-    for i in 1..=n {
-        let t = if i == n {
-            tenor_years
-        } else {
-            (i as f64) * dt
-        };
+    for t in payment_times(tenor_years, freq) {
         let tau = t - prev;
         let df_disc = disc_curve.discount_factor(t);
         fixed_pv += par_rate * tau * df_disc;
@@ -166,6 +171,40 @@ fn par_swap_residual_dual(
         prev = t;
     }
     fixed_pv - float_pv
+}
+
+/// Discount factor at `t`, log-linear between pillars and flat in the zero rate outside them.
+///
+/// NaN if `t` is NaN, or if the pillars are unsorted or lack a discount factor.
+pub(crate) fn log_linear_df(tenors: &[f64], dfs: &[f64], t: f64) -> f64 {
+    if t <= 0.0 || tenors.is_empty() {
+        return 1.0;
+    }
+    pillar_df(tenors, dfs, t).unwrap_or(f64::NAN)
+}
+
+fn pillar_df(tenors: &[f64], dfs: &[f64], t: f64) -> Option<f64> {
+    let first = *tenors.first()?;
+    if t <= first {
+        return Some(flat_zero_df(first, *dfs.first()?, t));
+    }
+    let last = tenors.len().checked_sub(1)?;
+    let last_tenor = *tenors.get(last)?;
+    if t >= last_tenor {
+        return Some(flat_zero_df(last_tenor, *dfs.get(last)?, t));
+    }
+    let above = tenors.partition_point(|&x| x < t);
+    let below = above.checked_sub(1)?;
+    let (t0, t1) = (*tenors.get(below)?, *tenors.get(above)?);
+    let (ln0, ln1) = (dfs.get(below)?.ln(), dfs.get(above)?.ln());
+    let w = (t - t0) / (t1 - t0);
+    Some((ln0 + w * (ln1 - ln0)).exp())
+}
+
+/// Discount factor at `t` under the constant zero rate implied by `df` at `tenor`.
+fn flat_zero_df(tenor: f64, df: f64, t: f64) -> f64 {
+    let zero = -df.ln() / tenor;
+    (-zero * t).exp()
 }
 
 /// Date-aware piecewise log-linear discount-factor yield curve.
@@ -300,34 +339,16 @@ impl PiecewiseYieldCurve {
 
 impl Curve for PiecewiseYieldCurve {
     fn discount_factor(&self, t: f64) -> f64 {
-        if t <= 0.0 || self.tenors.is_empty() {
-            return 1.0;
-        }
-        if t <= self.tenors[0] {
-            let z0 = -self.discount_factors[0].ln() / self.tenors[0];
-            return (-z0 * t).exp();
-        }
-        let last = self.tenors.len() - 1;
-        if t >= self.tenors[last] {
-            let zl = -self.discount_factors[last].ln() / self.tenors[last];
-            return (-zl * t).exp();
-        }
-        let i = self.tenors.partition_point(|&x| x < t);
-        let (t0, t1) = (self.tenors[i - 1], self.tenors[i]);
-        let (ln0, ln1) = (
-            self.discount_factors[i - 1].ln(),
-            self.discount_factors[i].ln(),
-        );
-        let w = (t - t0) / (t1 - t0);
-        (ln0 + w * (ln1 - ln0)).exp()
+        log_linear_df(&self.tenors, &self.discount_factors, t)
     }
 
     fn zero_rate(&self, t: f64) -> f64 {
         if t <= 1e-12 {
-            if self.tenors.is_empty() {
-                return 0.0;
-            }
-            return -self.discount_factors[0].ln() / self.tenors[0];
+            return match (self.tenors.first(), self.discount_factors.first()) {
+                (None, _) => 0.0,
+                (Some(tenor), Some(df)) => -df.ln() / tenor,
+                (Some(_), None) => f64::NAN,
+            };
         }
         -self.discount_factor(t).ln() / t
     }
@@ -336,6 +357,20 @@ impl Curve for PiecewiseYieldCurve {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_missing_discount_factor_or_nan_time_gives_nan() {
+        let curve = PiecewiseYieldCurve {
+            reference_date: NaiveDate::from_ymd_opt(2026, 6, 1).unwrap(),
+            day_count: DayCountConvention::Act365F,
+            tenors: vec![1.0, 2.0],
+            discount_factors: vec![0.95],
+        };
+        assert_eq!(curve.discount_factor(1.0), 0.95_f64.ln().exp());
+        assert!(curve.discount_factor(1.5).is_nan());
+        assert!(curve.discount_factor(3.0).is_nan());
+        assert!(curve.discount_factor(f64::NAN).is_nan());
+    }
 
     #[test]
     fn piecewise_bootstrap_reprices_deposits_and_swaps_to_1e_10() {
