@@ -1,22 +1,17 @@
-use crate::basket_op::{basket_performance, BasketOp};
-use crate::path_perf::PricePath;
+use crate::basket_op::{mean, AssetBasket, BasketOp};
 use crate::DslError;
 
 /// Arithmetic mean of worst-of performance across observation dates.
-pub fn avg_worst_of_performance(
-    path: &PricePath,
-    asset_keys: &[String],
+pub(crate) fn avg_worst_of_performance(
+    basket: &AssetBasket<'_>,
     dates: &[u32],
-    custom_weights: Option<&[f64]>,
 ) -> Result<f64, DslError> {
     if dates.is_empty() {
         return Err(DslError::Message("empty avg observation dates".into()));
     }
-    let sum: f64 = dates
+    let perfs = dates
         .iter()
-        .map(|&t| basket_performance(path, BasketOp::WorstOf, asset_keys, t, custom_weights))
-        .collect::<Result<Vec<_>, _>>()?
-        .into_iter()
-        .sum();
-    Ok(sum / dates.len() as f64)
+        .map(|&t| basket.perf(BasketOp::WorstOf, t))
+        .collect::<Result<Vec<_>, _>>()?;
+    mean(&perfs)
 }

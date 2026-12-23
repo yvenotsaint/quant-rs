@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 
-use crate::path_perf::PricePath;
+use crate::path_perf::{asset_keys, PricePath};
 use crate::DslError;
 
 /// Basket aggregation for performance-space triggers and payoffs.
@@ -43,13 +43,11 @@ pub fn basket_performance(
             Ok(max)
         }
         BasketOp::EqualWeightedBasketAverage => {
-            let sum: f64 = asset_keys
+            let perfs = asset_keys
                 .iter()
                 .map(|k| path.perf(k, t))
-                .collect::<Result<Vec<_>, _>>()?
-                .into_iter()
-                .sum();
-            Ok(sum / asset_keys.len() as f64)
+                .collect::<Result<Vec<_>, _>>()?;
+            mean(&perfs)
         }
         BasketOp::Custom => {
             let weights = custom_weights.ok_or_else(|| {
@@ -71,10 +69,37 @@ pub fn basket_performance(
     }
 }
 
+/// Arithmetic mean of a non-empty slice.
+pub(crate) fn mean(values: &[f64]) -> Result<f64, DslError> {
+    let count = u32::try_from(values.len())
+        .map_err(|_| DslError::Message("too many values to average".into()))?;
+    Ok(values.iter().sum::<f64>() / f64::from(count))
+}
+
+/// The basket `asset_1` to `asset_n` on one path.
+pub(crate) struct AssetBasket<'a> {
+    path: &'a PricePath,
+    keys: Vec<String>,
+    weights: Option<&'a [f64]>,
+}
+
+impl<'a> AssetBasket<'a> {
+    pub(crate) fn new(path: &'a PricePath, n_assets: usize, weights: Option<&'a [f64]>) -> Self {
+        Self {
+            path,
+            keys: asset_keys(n_assets),
+            weights,
+        }
+    }
+
+    pub(crate) fn perf(&self, op: BasketOp, t: u32) -> Result<f64, DslError> {
+        basket_performance(self.path, op, &self.keys, t, self.weights)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::path_perf::asset_keys;
 
     #[test]
     fn custom_weighted_basket_performance() {

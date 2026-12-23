@@ -1,142 +1,108 @@
-use crate::basket_op::{basket_performance, BasketOp};
-use crate::mechanics::memory_counter::coupon_amount;
+use crate::basket_op::AssetBasket;
+use crate::mechanics::memory_counter::{period_number, MemoryCoupon};
 use crate::mechanics::star_effect::star_triggered;
-use crate::path_perf::{asset_keys, PricePath};
-use crate::{Cashflow, DslError, Payoff};
+use crate::mechanics::trigger_for_row;
+use crate::{Cashflow, DslError, Payoff, PricePath};
 
-pub fn evaluate_phoenix_decoupled(
-    observation_dates: &[u32],
-    coupon_triggers: &[f64],
-    autocall_triggers: &[Option<f64>],
-    coupon_rate: f64,
-    notional: f64,
-    ccy: &str,
-    n_assets: usize,
-    basket_op_coupon: BasketOp,
-    basket_op_autocall: BasketOp,
-    basket_op_downside: BasketOp,
-    downside_barrier: f64,
-    capital_floor: f64,
-    final_maturity_t: u32,
-    has_memory: bool,
-    star_effect: bool,
-    star_barrier_pct: f64,
-    custom_weights: Option<&[f64]>,
-    initial_memory_counter: u32,
-    initial_had_payment: bool,
+const PRODUCT: &str = "decoupled phoenix";
+
+pub(crate) fn evaluate_phoenix_decoupled(
+    payoff: &Payoff,
     path: &PricePath,
 ) -> Result<Vec<Cashflow>, DslError> {
-    let keys = asset_keys(n_assets);
-    let w = custom_weights;
+    let Payoff::PhoenixDecoupled {
+        observation_dates,
+        coupon_triggers,
+        autocall_triggers,
+        coupon_rate,
+        notional,
+        ccy,
+        n_assets,
+        basket_op_coupon,
+        final_maturity_t,
+        has_memory,
+        custom_weights,
+        memory_counter,
+        had_payment,
+        ..
+    } = payoff
+    else {
+        return Err(DslError::wrong_product(PRODUCT));
+    };
+    let basket = AssetBasket::new(path, *n_assets, custom_weights.as_deref());
     let mut cashflows = Vec::new();
-    let mut m: u32 = initial_memory_counter;
-    let mut had_payment = initial_had_payment;
+    let mut coupon = MemoryCoupon {
+        has_memory: *has_memory,
+        missed: *memory_counter,
+        had_payment: *had_payment,
+        notional: *notional,
+        rate: *coupon_rate,
+    };
 
     for (idx, &t) in observation_dates.iter().enumerate() {
-        let n = (idx as u32) + 1;
-        let wo_cpn = basket_performance(path, basket_op_coupon, &keys, t, w)?;
-
-        if let Some(ac_bar) = autocall_triggers.get(idx).and_then(|o| *o) {
-            if star_effect && star_triggered(path, &keys, t, star_barrier_pct, w)? {
-                cashflows.push(Cashflow {
-                    t,
-                    amount: notional,
-                    ccy: ccy.to_string(),
-                });
-                return Ok(cashflows);
-            }
-
-            let wo_ac = basket_performance(path, basket_op_autocall, &keys, t, w)?;
-            if wo_ac >= ac_bar {
-                let cd = coupon_amount(has_memory, m, n, had_payment, notional, coupon_rate);
-                cashflows.push(Cashflow {
-                    t,
-                    amount: notional + cd,
-                    ccy: ccy.to_string(),
-                });
+        let n = period_number(idx);
+        let coupon_perf = basket.perf(*basket_op_coupon, t)?;
+        if let Some(trigger) = autocall_triggers.get(idx).copied().flatten() {
+            let due = coupon.amount(n);
+            if let Some(amount) = autocall_redemption(payoff, &basket, t, trigger, due)? {
+                cashflows.push(Cashflow::new(t, amount, ccy));
                 return Ok(cashflows);
             }
         }
-
-        let cpn_bar = coupon_triggers
-            .get(idx)
-            .copied()
-            .ok_or_else(|| DslError::Message(format!("missing coupon trigger for row {n}")))?;
-        if wo_cpn >= cpn_bar {
-            let cd = coupon_amount(has_memory, m, n, had_payment, notional, coupon_rate);
-            cashflows.push(Cashflow {
-                t,
-                amount: cd,
-                ccy: ccy.to_string(),
-            });
-            had_payment = true;
-            m = 0;
+        if coupon_perf >= trigger_for_row(coupon_triggers, idx)? {
+            cashflows.push(Cashflow::new(t, coupon.pay(n), ccy));
         } else {
-            m += 1;
+            coupon.miss();
         }
     }
 
-    let wo_final = basket_performance(path, basket_op_coupon, &keys, final_maturity_t, w)?;
-    let redemption = if wo_final < downside_barrier {
-        let avg = basket_performance(path, basket_op_downside, &keys, final_maturity_t, w)?;
-        notional * avg.max(capital_floor)
-    } else {
-        notional
-    };
-    cashflows.push(Cashflow {
-        t: final_maturity_t,
-        amount: redemption,
-        ccy: ccy.to_string(),
-    });
+    let redemption = final_redemption(payoff, &basket)?;
+    cashflows.push(Cashflow::new(*final_maturity_t, redemption, ccy));
     Ok(cashflows)
 }
 
-impl Payoff {
-    pub(super) fn evaluate_phoenix_decoupled(&self, path: &PricePath) -> Result<Vec<Cashflow>, DslError> {
-        match self {
-            Payoff::PhoenixDecoupled {
-                observation_dates,
-                coupon_triggers,
-                autocall_triggers,
-                coupon_rate,
-                notional,
-                ccy,
-                n_assets,
-                basket_op_coupon,
-                basket_op_autocall,
-                basket_op_downside,
-                downside_barrier,
-                capital_floor,
-                final_maturity_t,
-                has_memory,
-                star_effect,
-                star_barrier_pct,
-                custom_weights,
-                memory_counter,
-                had_payment,
-            } => evaluate_phoenix_decoupled(
-                observation_dates,
-                coupon_triggers,
-                autocall_triggers,
-                *coupon_rate,
-                *notional,
-                ccy,
-                *n_assets,
-                *basket_op_coupon,
-                *basket_op_autocall,
-                *basket_op_downside,
-                *downside_barrier,
-                *capital_floor,
-                *final_maturity_t,
-                *has_memory,
-                *star_effect,
-                *star_barrier_pct,
-                custom_weights.as_deref(),
-                *memory_counter,
-                *had_payment,
-                path,
-            ),
-            _ => unreachable!(),
-        }
+/// The amount paid if the note is called on `t`, or `None` if it continues.
+fn autocall_redemption(
+    payoff: &Payoff,
+    basket: &AssetBasket<'_>,
+    t: u32,
+    trigger: f64,
+    coupon_due: f64,
+) -> Result<Option<f64>, DslError> {
+    let Payoff::PhoenixDecoupled {
+        notional,
+        basket_op_autocall,
+        star_effect,
+        star_barrier_pct,
+        ..
+    } = payoff
+    else {
+        return Err(DslError::wrong_product(PRODUCT));
+    };
+    if *star_effect && star_triggered(basket, t, *star_barrier_pct)? {
+        return Ok(Some(*notional));
+    }
+    let called = basket.perf(*basket_op_autocall, t)? >= trigger;
+    Ok(called.then_some(notional + coupon_due))
+}
+
+fn final_redemption(payoff: &Payoff, basket: &AssetBasket<'_>) -> Result<f64, DslError> {
+    let Payoff::PhoenixDecoupled {
+        notional,
+        basket_op_coupon,
+        basket_op_downside,
+        downside_barrier,
+        capital_floor,
+        final_maturity_t,
+        ..
+    } = payoff
+    else {
+        return Err(DslError::wrong_product(PRODUCT));
+    };
+    if basket.perf(*basket_op_coupon, *final_maturity_t)? < *downside_barrier {
+        let downside_perf = basket.perf(*basket_op_downside, *final_maturity_t)?;
+        Ok(notional * downside_perf.max(*capital_floor))
+    } else {
+        Ok(*notional)
     }
 }

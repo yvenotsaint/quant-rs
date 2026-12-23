@@ -1,17 +1,6 @@
 {
   "all_targets": false,
   "crates": {
-    "payoff-dsl": {
-      "clippy::arithmetic_side_effects": 12,
-      "clippy::as_conversions": 15,
-      "clippy::else_if_without_else": 1,
-      "clippy::shadow_unrelated": 2,
-      "clippy::too_many_arguments": 6,
-      "clippy::too_many_lines": 8,
-      "clippy::unreachable": 7,
-      "clippy::wildcard_enum_match_arm": 9,
-      "unreachable_pub": 13
-    },
     "pe-conventions": {
       "clippy::arithmetic_side_effects": 5,
       "clippy::as_conversions": 2,
@@ -110,6 +99,6 @@
   "schema_version": 1,
   "scope": "workspace",
   "standard": "CR-RUST-STD 1.0 (50 LoC CR-003)",
-  "total": 1376,
-  "updated_utc": "2026-12-22T20:43:34Z"
+  "total": 1303,
+  "updated_utc": "2026-12-23T06:51:35Z"
 }

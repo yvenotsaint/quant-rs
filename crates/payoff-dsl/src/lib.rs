@@ -3,6 +3,39 @@
 //! Percent barriers in `PhoenixDecoupled` are **performance fractions** (0.90 = 90%).
 
 #![forbid(unsafe_code)]
+// CR-RUST-STD lock: these lints have zero findings, so production code may never regress.
+// Kept here because the Cargo.toml table would bind the test targets too.
+#![deny(static_mut_refs, unreachable_pub)]
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::arithmetic_side_effects,
+        clippy::as_conversions,
+        clippy::await_holding_lock,
+        clippy::cognitive_complexity,
+        clippy::else_if_without_else,
+        clippy::expect_used,
+        clippy::float_cmp,
+        clippy::host_endian_bytes,
+        clippy::indexing_slicing,
+        clippy::iter_over_hash_type,
+        clippy::large_futures,
+        clippy::large_stack_arrays,
+        clippy::let_underscore_future,
+        clippy::let_underscore_must_use,
+        clippy::mem_forget,
+        clippy::panic,
+        clippy::shadow_unrelated,
+        clippy::todo,
+        clippy::too_many_arguments,
+        clippy::too_many_lines,
+        clippy::unimplemented,
+        clippy::unreachable,
+        clippy::unwrap_used,
+        clippy::wildcard_enum_match_arm,
+        clippy::wildcard_imports,
+    )
+)]
 
 mod basket_op;
 mod credit_linked;
@@ -10,10 +43,12 @@ mod eki_guaranteed;
 mod mechanics;
 mod participation_autocall;
 mod path_perf;
+mod phoenix;
 mod phoenix_decoupled;
 pub mod phoenix_flag;
 mod ppn;
 mod primitives;
+mod vanilla;
 mod wof_note;
 
 pub use basket_op::{basket_performance, BasketOp};
@@ -50,6 +85,12 @@ pub enum DslError {
     MissingObservation(u32),
     #[error("{0}")]
     Message(String),
+}
+
+impl DslError {
+    fn wrong_product(expected: &str) -> Self {
+        DslError::Message(format!("payoff is not a {expected} node"))
+    }
 }
 
 /// Condition nodes: return a boolean when evaluated on a path.
@@ -103,54 +144,26 @@ pub enum Condition {
     Always,
 }
 
-impl Condition {
-    pub fn evaluate(&self, path: &PricePath) -> Result<bool, DslError> {
-        if let Some(res) = primitives::evaluate_composable_condition(self, path)? {
-            return Ok(res);
-        }
-        Ok(match self {
-            Condition::GreaterEq {
-                underlier,
-                t,
-                threshold,
-            } => path.get(underlier, *t)? >= *threshold,
-            Condition::LessEq {
-                underlier,
-                t,
-                threshold,
-            } => path.get(underlier, *t)? <= *threshold,
-            Condition::And(cs) => {
-                for c in cs {
-                    if !c.evaluate(path)? {
-                        return Ok(false);
-                    }
-                }
-                true
-            }
-            Condition::Or(cs) => {
-                for c in cs {
-                    if c.evaluate(path)? {
-                        return Ok(true);
-                    }
-                }
-                false
-            }
-            Condition::Always => true,
-            Condition::Not(_)
-            | Condition::BasketPerfGreaterEq { .. }
-            | Condition::BasketPerfLess { .. }
-            | Condition::AnyObservationBelow { .. }
-            | Condition::AnyObservationAbove { .. } => unreachable!(),
-        })
-    }
-}
-
 /// A cashflow produced by the payoff.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Cashflow {
     pub t: u32,
     pub amount: f64,
     pub ccy: String,
+}
+
+impl Cashflow {
+    fn new(t: u32, amount: f64, ccy: &str) -> Self {
+        Self {
+            t,
+            amount,
+            ccy: ccy.to_string(),
+        }
+    }
+}
+
+fn single(t: u32, amount: f64, ccy: &str) -> Vec<Cashflow> {
+    vec![Cashflow::new(t, amount, ccy)]
 }
 
 /// The payoff tree.
@@ -380,39 +393,9 @@ fn default_star_barrier() -> f64 {
 impl Payoff {
     pub fn evaluate(&self, path: &PricePath) -> Result<Vec<Cashflow>, DslError> {
         match self {
-            Payoff::Fixed { t, amount, ccy } => Ok(vec![Cashflow {
-                t: *t,
-                amount: *amount,
-                ccy: ccy.clone(),
-            }]),
-            Payoff::Call {
-                t,
-                underlier,
-                notional,
-                strike,
-                ccy,
-            } => {
-                let s = path.get(underlier, *t)?;
-                Ok(vec![Cashflow {
-                    t: *t,
-                    amount: notional * (s - strike).max(0.0),
-                    ccy: ccy.clone(),
-                }])
-            }
-            Payoff::Put {
-                t,
-                underlier,
-                notional,
-                strike,
-                ccy,
-            } => {
-                let s = path.get(underlier, *t)?;
-                Ok(vec![Cashflow {
-                    t: *t,
-                    amount: notional * (strike - s).max(0.0),
-                    ccy: ccy.clone(),
-                }])
-            }
+            Payoff::Fixed { t, amount, ccy } => Ok(single(*t, *amount, ccy)),
+            Payoff::Call { .. } => vanilla::evaluate_call(self, path),
+            Payoff::Put { .. } => vanilla::evaluate_put(self, path),
             Payoff::IfThenElse {
                 condition,
                 then_payoff,
@@ -431,212 +414,31 @@ impl Payoff {
                 }
                 Ok(out)
             }
-            Payoff::Autocall {
-                observation_dates,
-                trigger_template,
-                coupon,
-                coupon_ccy,
-                maturity_payoff,
-            } => {
-                for &date in observation_dates {
-                    let c = substitute_date(trigger_template, date);
-                    if c.evaluate(path)? {
-                        return Ok(vec![Cashflow {
-                            t: date,
-                            amount: *coupon,
-                            ccy: coupon_ccy.clone(),
-                        }]);
-                    }
-                }
-                maturity_payoff.evaluate(path)
+            Payoff::Autocall { .. } => phoenix::evaluate_autocall(self, path),
+            Payoff::WorstOf { .. } => vanilla::evaluate_worst_of(self, path),
+            Payoff::Basket { .. } => vanilla::evaluate_basket(self, path),
+            Payoff::Phoenix { .. } => phoenix::evaluate_phoenix(self, path),
+            Payoff::PhoenixDecoupled { .. } => {
+                phoenix_decoupled::evaluate_phoenix_decoupled(self, path)
             }
-            Payoff::WorstOf {
-                t,
-                underliers,
-                notionals,
-                strikes,
-                ccy,
-            } => {
-                let mut min_return = f64::INFINITY;
-                for ul in underliers {
-                    let s0 = path.get(ul, 0)?;
-                    let s_t = path.get(ul, *t)?;
-                    let ret = if s0 > 0.0 { s_t / s0 } else { 0.0 };
-                    if ret < min_return {
-                        min_return = ret;
-                    }
-                }
-                let notional = notionals.first().copied().unwrap_or(1.0);
-                let strike = strikes.first().copied().unwrap_or(1.0);
-                Ok(vec![Cashflow {
-                    t: *t,
-                    amount: notional * (min_return - strike).max(0.0),
-                    ccy: ccy.clone(),
-                }])
+            Payoff::EkiGuaranteedCoupon { .. } => {
+                eki_guaranteed::evaluate_eki_guaranteed_coupon(self, path)
             }
-            Payoff::Basket {
-                t,
-                underliers,
-                weights,
-                strikes,
-                notional,
-                ccy,
-            } => {
-                let mut basket = 0.0;
-                for (i, ul) in underliers.iter().enumerate() {
-                    let s0 = path.get(ul, 0)?;
-                    let s_t = path.get(ul, *t)?;
-                    let w = weights.get(i).copied().unwrap_or(0.0);
-                    let strike = strikes.get(i).copied().unwrap_or(1.0);
-                    basket += w
-                        * if strike > 0.0 {
-                            s_t / strike
-                        } else {
-                            s_t / s0.max(1e-12)
-                        };
-                }
-                Ok(vec![Cashflow {
-                    t: *t,
-                    amount: notional * (basket - 1.0).max(0.0),
-                    ccy: ccy.clone(),
-                }])
+            Payoff::CreditLinkedNote { .. } => {
+                credit_linked::evaluate_credit_linked_note(self, path)
             }
-            Payoff::Phoenix {
-                observation_dates,
-                trigger_template,
-                coupon,
-                coupon_ccy,
-                capital_barrier: _,
-                maturity_payoff,
-                use_legacy_memory,
-            } => evaluate_phoenix(
-                observation_dates,
-                trigger_template,
-                *coupon,
-                coupon_ccy,
-                maturity_payoff,
-                *use_legacy_memory,
-                path,
-            ),
-            Payoff::PhoenixDecoupled { .. } => self.evaluate_phoenix_decoupled(path),
-            Payoff::EkiGuaranteedCoupon { .. } => self.evaluate_eki_guaranteed_coupon(path),
-            Payoff::CreditLinkedNote { .. } => self.evaluate_credit_linked_note(path),
             Payoff::ProtectedPrincipalParticipation { .. } => {
-                self.evaluate_protected_principal_participation(path)
+                ppn::evaluate_protected_principal_participation(self, path)
             }
-            Payoff::WofNote { .. } => self.evaluate_wof_note(path),
-            Payoff::ParticipationAutocall { .. } => self.evaluate_participation_autocall(path),
-            other => match primitives::evaluate_composable_payoff(other, path) {
-                Some(res) => res,
-                None => Err(DslError::Message("unsupported composable payoff node".into())),
-            },
-        }
-    }
-}
-
-fn evaluate_phoenix(
-    observation_dates: &[u32],
-    trigger_template: &Condition,
-    coupon: f64,
-    coupon_ccy: &str,
-    maturity_payoff: &Payoff,
-    use_legacy_memory: bool,
-    path: &PricePath,
-) -> Result<Vec<Cashflow>, DslError> {
-    if use_legacy_memory {
-        let mut cumulative_unpaid = 0.0;
-        for &date in observation_dates {
-            cumulative_unpaid += coupon;
-            let c = substitute_date(trigger_template, date);
-            if c.evaluate(path)? {
-                return Ok(vec![Cashflow {
-                    t: date,
-                    amount: cumulative_unpaid,
-                    ccy: coupon_ccy.to_string(),
-                }]);
+            Payoff::WofNote { .. } => wof_note::evaluate_wof_note(self, path),
+            Payoff::ParticipationAutocall { .. } => {
+                participation_autocall::evaluate_participation_autocall(self, path)
             }
+            Payoff::BasketPerformanceRedemption { .. } => {
+                primitives::evaluate_basket_redemption(self, path)
+            }
+            Payoff::ScheduleCoupons { .. } => primitives::evaluate_schedule_coupons(self, path),
         }
-        let mut result = maturity_payoff.evaluate(path)?;
-        if !observation_dates.is_empty() {
-            result.push(Cashflow {
-                t: *observation_dates.last().unwrap_or(&0),
-                amount: cumulative_unpaid,
-                ccy: coupon_ccy.to_string(),
-            });
-        }
-        return Ok(result);
-    }
-
-    let mut m: u32 = 0;
-    let had_payment = false;
-    for (idx, &date) in observation_dates.iter().enumerate() {
-        let n = (idx as u32) + 1;
-        let c = substitute_date(trigger_template, date);
-        if c.evaluate(path)? {
-            let memory = if had_payment { m } else { n - 1 };
-            return Ok(vec![Cashflow {
-                t: date,
-                amount: coupon * (memory + 1) as f64,
-                ccy: coupon_ccy.to_string(),
-            }]);
-        }
-        m += 1;
-    }
-    maturity_payoff.evaluate(path)
-}
-
-fn substitute_date(c: &Condition, new_t: u32) -> Condition {
-    match c {
-        Condition::GreaterEq {
-            underlier,
-            threshold,
-            ..
-        } => Condition::GreaterEq {
-            underlier: underlier.clone(),
-            t: new_t,
-            threshold: *threshold,
-        },
-        Condition::LessEq {
-            underlier,
-            threshold,
-            ..
-        } => Condition::LessEq {
-            underlier: underlier.clone(),
-            t: new_t,
-            threshold: *threshold,
-        },
-        Condition::And(cs) => Condition::And(cs.iter().map(|c| substitute_date(c, new_t)).collect()),
-        Condition::Or(cs) => Condition::Or(cs.iter().map(|c| substitute_date(c, new_t)).collect()),
-        Condition::Not(c) => Condition::Not(Box::new(substitute_date(c, new_t))),
-        Condition::BasketPerfGreaterEq {
-            keys,
-            basket_op,
-            weights,
-            threshold,
-            ..
-        } => Condition::BasketPerfGreaterEq {
-            keys: keys.clone(),
-            basket_op: *basket_op,
-            weights: weights.clone(),
-            t: new_t,
-            threshold: *threshold,
-        },
-        Condition::BasketPerfLess {
-            keys,
-            basket_op,
-            weights,
-            threshold,
-            ..
-        } => Condition::BasketPerfLess {
-            keys: keys.clone(),
-            basket_op: *basket_op,
-            weights: weights.clone(),
-            t: new_t,
-            threshold: *threshold,
-        },
-        other @ (Condition::AnyObservationBelow { .. }
-        | Condition::AnyObservationAbove { .. }
-        | Condition::Always) => other.clone(),
     }
 }
 
