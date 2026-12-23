@@ -7,6 +7,10 @@ All notable changes to `quant-rs` are documented in this file.
 ### Changed
 - **`quant-math`:** `bisect` and `brent` return `MathError::Domain` when the function gives NaN. They could previously return a number that was not a root.
 
+### Fixed
+- **`quant-engines`:** `FdBlackScholesBarrierEngine` priced on a grid far too coarse because of misplaced arguments. It now agrees with the closed form within its monitoring and grid error.
+- **`quant-engines`:** `FdBlackScholesBarrierEngine` includes the rebate, which it ignored before, and rejects a negative one.
+
 ## [v0.3.0] — 2026-12-20
 
 ### Added
