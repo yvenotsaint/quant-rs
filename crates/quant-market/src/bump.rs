@@ -251,34 +251,14 @@ impl MarketContext {
     /// Unaffected `Arc` curves, surfaces, and stores are shared directly with `self`.
     pub fn apply_bump(&self, spec: &BumpSpec) -> Result<MarketContext, MarketError> {
         match spec {
-            BumpSpec::SpotBump { id, shift } => {
-                let base = self.spot(id)?;
-                let bumped = shift.apply(base);
-                if !bumped.is_finite() {
-                    return Err(MarketError::InvalidBump(format!(
-                        "non-finite bumped spot for {id}"
-                    )));
-                }
-                Ok(self.with_spot(id.clone(), bumped))
-            }
-            BumpSpec::FxBump { pair, shift } => {
-                let base = self.fx_rate(pair)?;
-                let bumped = shift.apply(base);
-                if !bumped.is_finite() || bumped <= 0.0 {
-                    return Err(MarketError::InvalidBump(format!(
-                        "invalid bumped FX rate {bumped} for {pair}"
-                    )));
-                }
-                Ok(self.with_fx(pair.clone(), bumped))
-            }
-            BumpSpec::CurveParallelBump { id, bp } => {
-                let base = self.curve_arc(id)?;
-                let wrapped: Arc<dyn Curve> = Arc::new(ParallelShiftedCurve {
+            BumpSpec::SpotBump { id, shift } => self.bump_spot(id, *shift),
+            BumpSpec::FxBump { pair, shift } => self.bump_fx(pair, *shift),
+            BumpSpec::CurveParallelBump { id, bp } => self.wrap_curve(id, |base| {
+                Arc::new(ParallelShiftedCurve {
                     base,
                     shift_rate: *bp * 1e-4,
-                });
-                Ok(self.with_curve(id.clone(), wrapped))
-            }
+                })
+            }),
             BumpSpec::CurveKeyRateBump {
                 id,
                 pillar_tenor,
@@ -286,26 +266,22 @@ impl MarketContext {
                 next_tenor,
                 bp,
                 kernel,
-            } => {
-                let base = self.curve_arc(id)?;
-                let wrapped: Arc<dyn Curve> = Arc::new(KeyRateShiftedCurve {
+            } => self.wrap_curve(id, |base| {
+                Arc::new(KeyRateShiftedCurve {
                     base,
                     pillar_tenor: *pillar_tenor,
                     prev_tenor: *prev_tenor,
                     next_tenor: *next_tenor,
                     shift_rate: *bp * 1e-4,
                     kernel: *kernel,
-                });
-                Ok(self.with_curve(id.clone(), wrapped))
-            }
-            BumpSpec::VolParallelBump { id, abs_vol } => {
-                let base = self.vol_surface_arc(id)?;
-                let wrapped: Arc<dyn VolSurface> = Arc::new(ParallelShiftedVolSurface {
+                })
+            }),
+            BumpSpec::VolParallelBump { id, abs_vol } => self.wrap_vol_surface(id, |base| {
+                Arc::new(ParallelShiftedVolSurface {
                     base,
                     shift: *abs_vol,
-                });
-                Ok(self.with_vol_surface(id.clone(), wrapped))
-            }
+                })
+            }),
             BumpSpec::VolBucketBump {
                 id,
                 strike_min,
@@ -314,48 +290,111 @@ impl MarketContext {
                 expiry_max,
                 abs_vol,
             } => {
-                let base = self.vol_surface_arc(id)?;
-                let wrapped: Arc<dyn VolSurface> = Arc::new(BucketShiftedVolSurface {
-                    base,
-                    strike_min: *strike_min,
-                    strike_max: *strike_max,
-                    expiry_min: *expiry_min,
-                    expiry_max: *expiry_max,
-                    shift: *abs_vol,
-                });
-                Ok(self.with_vol_surface(id.clone(), wrapped))
+                let strikes = (*strike_min, *strike_max);
+                self.bump_vol_bucket(id, strikes, (*expiry_min, *expiry_max), *abs_vol)
             }
-            BumpSpec::HazardParallelBump { id, bp } => {
-                let base = self.hazard_curve(id)?;
-                let shift = *bp * 1e-4;
-                let bumped_hazards: Vec<f64> =
-                    base.hazards.iter().map(|&h| (h + shift).max(0.0)).collect();
-                let bumped = HazardCurve::new(base.tenors.clone(), bumped_hazards)
-                    .map_err(|e| MarketError::InvalidBump(e.to_string()))?;
-                Ok(self.with_hazard_curve(id.clone(), Arc::new(bumped)))
-            }
-            BumpSpec::TimeRoll { days, roll_mode } => {
-                let new_date = self.valuation_date() + Duration::days(*days);
-                let mut next = self.with_valuation_date(new_date);
-                if matches!(roll_mode, RollMode::RollDownForward) && *days > 0 {
-                    let dt_years = *days as f64 / 365.0;
-                    for (id, base) in self.curves() {
-                        let rolled: Arc<dyn Curve> = Arc::new(RolledCurve {
-                            base: Arc::clone(base),
-                            dt_years,
-                        });
-                        next = next.with_curve(id.clone(), rolled);
-                    }
-                }
-                Ok(next)
-            }
-            BumpSpec::CompositeScenario(specs) => {
-                let mut ctx = self.clone();
-                for s in specs {
-                    ctx = ctx.apply_bump(s)?;
-                }
-                Ok(ctx)
-            }
+            BumpSpec::HazardParallelBump { id, bp } => self.bump_hazard(id, *bp),
+            BumpSpec::TimeRoll { days, roll_mode } => self.roll(*days, *roll_mode),
+            BumpSpec::CompositeScenario(specs) => specs
+                .iter()
+                .try_fold(self.clone(), |ctx, bump| ctx.apply_bump(bump)),
         }
     }
+
+    fn bump_spot(&self, id: &SpotId, shift: Shift) -> Result<MarketContext, MarketError> {
+        let bumped = shift.apply(self.spot(id)?);
+        if !bumped.is_finite() {
+            return Err(MarketError::InvalidBump(format!(
+                "non-finite bumped spot for {id}"
+            )));
+        }
+        Ok(self.with_spot(id.clone(), bumped))
+    }
+
+    fn bump_fx(&self, pair: &FxPair, shift: Shift) -> Result<MarketContext, MarketError> {
+        let bumped = shift.apply(self.fx_rate(pair)?);
+        if !bumped.is_finite() || bumped <= 0.0 {
+            return Err(MarketError::InvalidBump(format!(
+                "invalid bumped FX rate {bumped} for {pair}"
+            )));
+        }
+        Ok(self.with_fx(pair.clone(), bumped))
+    }
+
+    fn bump_hazard(&self, id: &HazardCurveId, bp: f64) -> Result<MarketContext, MarketError> {
+        let base = self.hazard_curve(id)?;
+        let shift = bp * 1e-4;
+        let hazards = base.hazards.iter().map(|&h| (h + shift).max(0.0)).collect();
+        let bumped = HazardCurve::new(base.tenors.clone(), hazards)
+            .map_err(|e| MarketError::InvalidBump(e.to_string()))?;
+        Ok(self.with_hazard_curve(id.clone(), Arc::new(bumped)))
+    }
+
+    fn bump_vol_bucket(
+        &self,
+        id: &VolSurfaceId,
+        (strike_min, strike_max): (f64, f64),
+        (expiry_min, expiry_max): (f64, f64),
+        shift: f64,
+    ) -> Result<MarketContext, MarketError> {
+        self.wrap_vol_surface(id, |base| {
+            Arc::new(BucketShiftedVolSurface {
+                base,
+                strike_min,
+                strike_max,
+                expiry_min,
+                expiry_max,
+                shift,
+            })
+        })
+    }
+
+    fn wrap_curve(
+        &self,
+        id: &CurveId,
+        wrap: impl FnOnce(Arc<dyn Curve>) -> Arc<dyn Curve>,
+    ) -> Result<MarketContext, MarketError> {
+        let base = self.curve_arc(id)?;
+        Ok(self.with_curve(id.clone(), wrap(base)))
+    }
+
+    fn wrap_vol_surface(
+        &self,
+        id: &VolSurfaceId,
+        wrap: impl FnOnce(Arc<dyn VolSurface>) -> Arc<dyn VolSurface>,
+    ) -> Result<MarketContext, MarketError> {
+        let base = self.vol_surface_arc(id)?;
+        Ok(self.with_vol_surface(id.clone(), wrap(base)))
+    }
+
+    fn roll(&self, days: i64, roll_mode: RollMode) -> Result<MarketContext, MarketError> {
+        let new_date = Duration::try_days(days)
+            .and_then(|roll| self.valuation_date().checked_add_signed(roll))
+            .ok_or_else(|| out_of_range(days))?;
+        let mut next = self.with_valuation_date(new_date);
+        if matches!(roll_mode, RollMode::RollDownForward) && days > 0 {
+            let dt_years = days_to_f64(days)? / 365.0;
+            for (id, base) in self.curves() {
+                let rolled: Arc<dyn Curve> = Arc::new(RolledCurve {
+                    base: Arc::clone(base),
+                    dt_years,
+                });
+                next = next.with_curve(id.clone(), rolled);
+            }
+        }
+        Ok(next)
+    }
+}
+
+/// `days` as a float. All rolls between supported dates fit in an `i32`.
+pub(crate) fn days_to_f64(days: i64) -> Result<f64, MarketError> {
+    i32::try_from(days)
+        .map(f64::from)
+        .map_err(|_| out_of_range(days))
+}
+
+fn out_of_range(days: i64) -> MarketError {
+    MarketError::InvalidBump(format!(
+        "a roll by {days} days leaves the supported date range"
+    ))
 }

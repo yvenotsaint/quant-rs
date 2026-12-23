@@ -72,17 +72,15 @@ pub struct CorrelationMatrix {
 impl CorrelationMatrix {
     pub fn new(names: Vec<String>, values: Vec<f64>) -> Result<Self, MarketError> {
         let n = names.len();
-        if values.len() != n * n {
+        let expected = n.saturating_mul(n);
+        if values.len() != expected {
             return Err(MarketError::InvalidCorrelation(format!(
-                "expected {} entries for {} assets, got {}",
-                n * n,
-                n,
+                "expected {expected} entries for {n} assets, got {}",
                 values.len()
             )));
         }
-        for i in 0..n {
-            for j in 0..n {
-                let v = values[i * n + j];
+        for (i, row) in values.chunks(n.max(1)).enumerate() {
+            for (j, &v) in row.iter().enumerate() {
                 if !v.is_finite() || !(-1.0..=1.0).contains(&v) {
                     return Err(MarketError::InvalidCorrelation(format!(
                         "entry ({i},{j})={v} outside [-1, 1]"
@@ -100,7 +98,7 @@ impl CorrelationMatrix {
     pub fn get(&self, i: usize, j: usize) -> Option<f64> {
         let n = self.names.len();
         if i < n && j < n {
-            Some(self.values[i * n + j])
+            self.values.get(i.checked_mul(n)?.checked_add(j)?).copied()
         } else {
             None
         }
@@ -135,16 +133,25 @@ impl std::fmt::Debug for MarketContext {
         f.debug_struct("MarketContext")
             .field("valuation_date", &self.valuation_date)
             .field("curves", &self.curves.keys().collect::<Vec<_>>())
-            .field("vol_surfaces", &self.vol_surfaces.keys().collect::<Vec<_>>())
+            .field(
+                "vol_surfaces",
+                &self.vol_surfaces.keys().collect::<Vec<_>>(),
+            )
             .field("spots", &self.spots)
             .field("fx_rates", &self.fx_rates)
-            .field("hazard_curves", &self.hazard_curves.keys().collect::<Vec<_>>())
+            .field(
+                "hazard_curves",
+                &self.hazard_curves.keys().collect::<Vec<_>>(),
+            )
             .field(
                 "inflation_curves",
                 &self.inflation_curves.keys().collect::<Vec<_>>(),
             )
             .field("fixings", &self.fixings.keys().collect::<Vec<_>>())
-            .field("correlations", &self.correlations.keys().collect::<Vec<_>>())
+            .field(
+                "correlations",
+                &self.correlations.keys().collect::<Vec<_>>(),
+            )
             .finish()
     }
 }
@@ -205,11 +212,7 @@ impl MarketContext {
         next
     }
 
-    pub fn with_hazard_curve(
-        &self,
-        id: impl Into<HazardCurveId>,
-        curve: Arc<HazardCurve>,
-    ) -> Self {
+    pub fn with_hazard_curve(&self, id: impl Into<HazardCurveId>, curve: Arc<HazardCurve>) -> Self {
         let mut next = self.clone();
         next.hazard_curves.insert(id.into(), curve);
         next
@@ -225,11 +228,7 @@ impl MarketContext {
         next
     }
 
-    pub fn with_fixing_store(
-        &self,
-        index: impl Into<IndexId>,
-        store: Arc<FixingStore>,
-    ) -> Self {
+    pub fn with_fixing_store(&self, index: impl Into<IndexId>, store: Arc<FixingStore>) -> Self {
         let mut next = self.clone();
         next.fixings.insert(index.into(), store);
         next

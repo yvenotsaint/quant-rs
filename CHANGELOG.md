@@ -7,6 +7,9 @@ All notable changes to `quant-rs` are documented in this file.
 ### Fixed
 - **`quant-credit`:** missing input gives NaN instead of a panic. No other result changes.
   - This covers a `HazardCurve` with fewer hazard rates than tenors, a defaulted name without a notional, and default times without idiosyncratic factors.
+- **`quant-market`:** two panics are gone. No other result changes.
+  - A `TimeRoll` past the supported date range returns `MarketError::InvalidBump`.
+  - `CorrelationMatrix::get` returns `None` when `values` lacks the entry.
 
 ## [v0.5.0] - 2026-12-23
 

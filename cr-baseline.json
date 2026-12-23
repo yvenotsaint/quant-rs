@@ -21,13 +21,6 @@
       "clippy::too_many_arguments": 1,
       "clippy::too_many_lines": 17
     },
-    "quant-market": {
-      "clippy::arithmetic_side_effects": 10,
-      "clippy::as_conversions": 2,
-      "clippy::indexing_slicing": 7,
-      "clippy::too_many_lines": 2,
-      "clippy::unwrap_used": 1
-    },
     "quant-mc": {
       "clippy::arithmetic_side_effects": 57,
       "clippy::as_conversions": 49,
@@ -75,6 +68,6 @@
   "schema_version": 1,
   "scope": "workspace",
   "standard": "CR-RUST-STD 1.0 (50 LoC CR-003)",
-  "total": 965,
-  "updated_utc": "2026-12-23T11:01:51Z"
+  "total": 943,
+  "updated_utc": "2026-12-23T11:08:30Z"
 }

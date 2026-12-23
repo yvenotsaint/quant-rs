@@ -3,7 +3,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::bump::{BucketKernel, BumpSpec, RollMode, Shift};
+use crate::bump::{days_to_f64, BucketKernel, BumpSpec, RollMode, Shift};
 use crate::context::MarketContext;
 use crate::error::MarketError;
 use crate::keys::{CurveId, HazardCurveId, SpotId, VolSurfaceId};
@@ -91,94 +91,39 @@ where
         ..Default::default()
     };
 
-    if let Some(spot_id) = &targets.spot {
-        let s0 = base.spot(spot_id)?;
-        let ds = (s0 * cfg.spot_rel).abs().max(1e-8);
-        let up_ctx = base.apply_bump(&BumpSpec::SpotBump {
-            id: spot_id.clone(),
+    if let Some(id) = &targets.spot {
+        let ds = (base.spot(id)? * cfg.spot_rel).abs().max(1e-8);
+        let (up, down) = price_up_and_down(base, &pricer, ds, |ds| BumpSpec::SpotBump {
+            id: id.clone(),
             shift: Shift::Absolute(ds),
         })?;
-        let dn_ctx = base.apply_bump(&BumpSpec::SpotBump {
-            id: spot_id.clone(),
-            shift: Shift::Absolute(-ds),
-        })?;
-        let v_up = pricer(&up_ctx)?;
-        let v_dn = pricer(&dn_ctx)?;
-        out.delta = Some((v_up - v_dn) / (2.0 * ds));
-        out.gamma = Some((v_up - 2.0 * base_npv + v_dn) / (ds * ds));
+        out.delta = Some((up - down) / (2.0 * ds));
+        out.gamma = Some((up - 2.0 * base_npv + down) / (ds * ds));
     }
 
-    if let Some(vol_id) = &targets.vol_surface {
+    if let Some(id) = &targets.vol_surface {
         let h = cfg.vol_abs.abs().max(1e-6);
-        let up_ctx = base.apply_bump(&BumpSpec::VolParallelBump {
-            id: vol_id.clone(),
-            abs_vol: h,
-        })?;
-        let dn_ctx = base.apply_bump(&BumpSpec::VolParallelBump {
-            id: vol_id.clone(),
-            abs_vol: -h,
-        })?;
-        let v_up = pricer(&up_ctx)?;
-        let v_dn = pricer(&dn_ctx)?;
-        out.vega = Some((v_up - v_dn) / (2.0 * h));
+        out.vega = Some(central_difference(base, &pricer, h, |abs_vol| {
+            BumpSpec::VolParallelBump {
+                id: id.clone(),
+                abs_vol,
+            }
+        })?);
     }
 
-    if let Some(curve_id) = &targets.discount_curve {
+    if let Some(id) = &targets.discount_curve {
         let bp = cfg.rate_bp.abs().max(1e-4);
-        let up_ctx = base.apply_bump(&BumpSpec::CurveParallelBump {
-            id: curve_id.clone(),
-            bp,
-        })?;
-        let dn_ctx = base.apply_bump(&BumpSpec::CurveParallelBump {
-            id: curve_id.clone(),
-            bp: -bp,
-        })?;
-        let v_up = pricer(&up_ctx)?;
-        let v_dn = pricer(&dn_ctx)?;
-        out.dv01 = Some((v_up - v_dn) / (2.0 * bp));
-
-        let tenors = &cfg.key_rate_tenors;
-        for (i, &tenor) in tenors.iter().enumerate() {
-            let prev = if i > 0 { Some(tenors[i - 1]) } else { None };
-            let next = if i + 1 < tenors.len() {
-                Some(tenors[i + 1])
-            } else {
-                None
-            };
-            let k_up = base.apply_bump(&BumpSpec::CurveKeyRateBump {
-                id: curve_id.clone(),
-                pillar_tenor: tenor,
-                prev_tenor: prev,
-                next_tenor: next,
-                bp,
-                kernel: cfg.key_rate_kernel,
-            })?;
-            let k_dn = base.apply_bump(&BumpSpec::CurveKeyRateBump {
-                id: curve_id.clone(),
-                pillar_tenor: tenor,
-                prev_tenor: prev,
-                next_tenor: next,
-                bp: -bp,
-                kernel: cfg.key_rate_kernel,
-            })?;
-            let kr_val = (pricer(&k_up)? - pricer(&k_dn)?) / (2.0 * bp);
-            out.key_rate_dv01.push((tenor, kr_val));
-        }
+        out.dv01 = Some(central_difference(base, &pricer, bp, |bp| {
+            BumpSpec::CurveParallelBump { id: id.clone(), bp }
+        })?);
+        out.key_rate_dv01 = key_rate_dv01(base, &pricer, cfg, id, bp)?;
     }
 
-    if let Some(hazard_id) = &targets.hazard_curve {
+    if let Some(id) = &targets.hazard_curve {
         let bp = cfg.hazard_bp.abs().max(1e-4);
-        let up_ctx = base.apply_bump(&BumpSpec::HazardParallelBump {
-            id: hazard_id.clone(),
-            bp,
-        })?;
-        let dn_ctx = base.apply_bump(&BumpSpec::HazardParallelBump {
-            id: hazard_id.clone(),
-            bp: -bp,
-        })?;
-        let v_up = pricer(&up_ctx)?;
-        let v_dn = pricer(&dn_ctx)?;
-        out.cs01 = Some((v_up - v_dn) / (2.0 * bp));
+        out.cs01 = Some(central_difference(base, &pricer, bp, |bp| {
+            BumpSpec::HazardParallelBump { id: id.clone(), bp }
+        })?);
     }
 
     if targets.compute_theta && cfg.theta_days != 0 {
@@ -187,10 +132,75 @@ where
             roll_mode: cfg.theta_roll_mode,
         })?;
         let v_next = pricer(&rolled)?;
-        out.theta_per_day = Some((v_next - base_npv) / (cfg.theta_days as f64));
+        out.theta_per_day = Some((v_next - base_npv) / days_to_f64(cfg.theta_days)?);
     }
 
     Ok(out)
+}
+
+/// Prices with `bump(size)` and with `bump(-size)`.
+fn price_up_and_down<F, E>(
+    base: &MarketContext,
+    pricer: &F,
+    size: f64,
+    bump: impl Fn(f64) -> BumpSpec,
+) -> Result<(f64, f64), E>
+where
+    F: Fn(&MarketContext) -> Result<f64, E>,
+    E: From<MarketError>,
+{
+    let up = base.apply_bump(&bump(size))?;
+    let down = base.apply_bump(&bump(-size))?;
+    Ok((pricer(&up)?, pricer(&down)?))
+}
+
+/// Price change per unit of the bump: `(V(+size) - V(-size)) / (2 * size)`.
+fn central_difference<F, E>(
+    base: &MarketContext,
+    pricer: &F,
+    size: f64,
+    bump: impl Fn(f64) -> BumpSpec,
+) -> Result<f64, E>
+where
+    F: Fn(&MarketContext) -> Result<f64, E>,
+    E: From<MarketError>,
+{
+    let (up, down) = price_up_and_down(base, pricer, size, bump)?;
+    Ok((up - down) / (2.0 * size))
+}
+
+/// `(tenor, dv01)` for each key-rate tenor of `cfg`.
+fn key_rate_dv01<F, E>(
+    base: &MarketContext,
+    pricer: &F,
+    cfg: &NumericalGreeksConfig,
+    id: &CurveId,
+    size_bp: f64,
+) -> Result<Vec<(f64, f64)>, E>
+where
+    F: Fn(&MarketContext) -> Result<f64, E>,
+    E: From<MarketError>,
+{
+    let tenors = &cfg.key_rate_tenors;
+    let previous = std::iter::once(None).chain(tenors.iter().copied().map(Some));
+    let next = tenors.iter().copied().skip(1).map(Some);
+    tenors
+        .iter()
+        .zip(previous)
+        .zip(next.chain(std::iter::once(None)))
+        .map(|((&tenor, prev_tenor), next_tenor)| {
+            let dv01 =
+                central_difference(base, pricer, size_bp, |bp| BumpSpec::CurveKeyRateBump {
+                    id: id.clone(),
+                    pillar_tenor: tenor,
+                    prev_tenor,
+                    next_tenor,
+                    bp,
+                    kernel: cfg.key_rate_kernel,
+                })?;
+            Ok((tenor, dv01))
+        })
+        .collect()
 }
 
 /// Evaluate a slice of scenarios sequentially in deterministic index order.
