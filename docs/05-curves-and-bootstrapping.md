@@ -13,6 +13,8 @@ All yield curves implement `Curve`, supporting both continuous-time year fractio
 
 Available curve implementations include `FlatCurve`, `ZeroCurve`, `NelsonSiegelSvensson`, `MonotoneConvexCurve`, and `PiecewiseYieldCurve`.
 
+Curves built from pillars hold the zero rate flat outside them: the first pillar's rate applies before it, and the last pillar's rate after it.
+
 ## Bootstrapping with `PiecewiseYieldCurve`
 
 `PiecewiseYieldCurve::bootstrap` builds a piecewise log-linear discount-factor curve from an ordered set of `RateHelper` instruments (`Deposit`, `Ois`, `Swap`). Because discount factors are interpolated log-linearly between pillars, instantaneous forward rates are piecewise-constant and every calibration helper reprices to \\(< 10^{-10}\\) NPV residual:
