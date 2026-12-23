@@ -9,7 +9,7 @@ A pure-Rust, `#![forbid(unsafe_code)]`, lock-free quantitative finance library i
 - **Declarative Structured-Product Payoff DSL (`payoff-dsl`):** First-class IR for Phoenix, Autocallable, Worst-Of, EKI, PPN, and CLN payoffs evaluated directly over correlated Monte Carlo paths.
 - **Permanent QuantLib C++ Parity Oracle (`ql-parity-tests`):** CI-only **11-suite numerical verification harness (84 cases)** with JSON/Markdown parity scorecards (`libQuantLib.a` is never linked in production crates).
 
-## Workspace Crates (`v0.3.0`)
+## Workspace Crates (`v0.4.0`)
 
 | Crate | Scope |
 |---|---|
