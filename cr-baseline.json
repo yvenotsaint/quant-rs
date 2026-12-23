@@ -47,13 +47,6 @@
       "clippy::too_many_lines": 18,
       "clippy::wildcard_enum_match_arm": 2
     },
-    "quant-payoffs": {
-      "clippy::as_conversions": 3,
-      "clippy::else_if_without_else": 1,
-      "clippy::indexing_slicing": 3,
-      "clippy::too_many_lines": 3,
-      "clippy::wildcard_enum_match_arm": 2
-    },
     "quant-pde": {
       "clippy::too_many_arguments": 2
     },
@@ -82,6 +75,6 @@
   "schema_version": 1,
   "scope": "workspace",
   "standard": "CR-RUST-STD 1.0 (50 LoC CR-003)",
-  "total": 977,
-  "updated_utc": "2026-12-23T10:38:15Z"
+  "total": 965,
+  "updated_utc": "2026-12-23T11:01:51Z"
 }
