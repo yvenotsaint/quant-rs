@@ -9,7 +9,10 @@ All notable changes to `quant-rs` are documented in this file.
   - The at-the-money variance came from a wrong formula, and the correlation from a raw SVI fit that often got stuck. Each expiry is now fitted directly with an SSVI slice.
   - For quotes from an exact surface with a 20% at-the-money vol and correlation -0.7, the 1-year at-the-money vol was 17.5% and is now 20%.
   - Many inputs that failed with a false calendar arbitrage or convergence error now calibrate.
-  - `calibrate_svi` is unchanged and can still return a poor fit.
+- **`quant-surfaces`:** `calibrate_svi` finds the best fit instead of often stopping at a poor one. **This changes its results.**
+  - Quotes from an exact SVI smile are now recovered. The old fit could miss them by more than 30 vol points.
+  - The fitted wings respect Lee's moment bound, `b * (1 + |rho|) <= 2`. They had no limit before.
+  - NaN or infinite quotes, and strikes or forwards that are not positive, now return an error instead of meaningless parameters.
 - **`quant-surfaces`:** two cases return a result instead of panicking. No other result changes.
   - `VolSurfaceForStrp` gives NaN when it has no SABR or SVI slices, or when a NaN time in the SSVI term structure leaves no neighbouring points.
   - `check_arbitrage` and `check_arbitrage_with_forward` skip strikes that have no quote. The calendar check already did.
