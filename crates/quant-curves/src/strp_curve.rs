@@ -68,7 +68,7 @@ impl RateCurveForStrp {
                 tenors: tenors.clone(),
                 rates: rates.iter().map(|r| r + shift).collect(),
             },
-            _ => {
+            Self::Cubic(_) | Self::MonotoneConvex(_) | Self::NelsonSiegelSvensson(_) => {
                 let tenors = [0.25, 0.5, 1.0, 2.0, 3.0, 5.0, 7.0, 10.0, 15.0, 20.0];
                 let rates: Vec<f64> = tenors.iter().map(|t| self.zero_rate(*t) + shift).collect();
                 Self::PiecewiseLinear {
@@ -147,74 +147,58 @@ fn parse_nss(params: &Value) -> Option<NelsonSiegelSvensson> {
 }
 
 fn parse_tenors_rates(params: &Value) -> Option<(Vec<f64>, Vec<f64>)> {
-    if let (Some(t_arr), Some(r_arr)) = (
-        params
-            .get("tenors_years")
-            .or_else(|| params.get("tenors"))
-            .and_then(|v| v.as_array()),
-        params
-            .get("rates")
-            .or_else(|| params.get("zero_rates"))
-            .or_else(|| params.get("hazard_rates"))
-            .and_then(|v| v.as_array()),
-    ) {
-        let tenors: Vec<f64> = t_arr.iter().filter_map(|v| v.as_f64()).collect();
-        let rates: Vec<f64> = r_arr.iter().filter_map(|v| v.as_f64()).collect();
-        if tenors.len() == rates.len() && !tenors.is_empty() {
-            return Some((tenors, rates));
-        }
-    }
+    parse_rate_arrays(params).or_else(|| parse_pillars(params))
+}
 
-    // Production `curves.curve_snapshot.resolved_params` format:
-    // `{"pillars": [{"tenor_years": 0.25, "zero_rate": 0.14, ...}, ...]}` or `[[t, r], ...]`.
-    if let Some(pillars) = params.get("pillars").and_then(|v| v.as_array()) {
-        let mut pairs: Vec<(f64, f64)> = Vec::with_capacity(pillars.len());
-        for p in pillars {
-            let parsed = if let Some(obj) = p.as_object() {
-                let t = obj
-                    .get("tenor_years")
-                    .or_else(|| obj.get("tenor"))
-                    .and_then(|v| v.as_f64());
-                let r = obj
-                    .get("zero_rate")
-                    .or_else(|| obj.get("rate"))
-                    .or_else(|| obj.get("par_rate"))
-                    .and_then(|v| v.as_f64())
-                    .or_else(|| {
-                        let df = obj.get("discount_factor").and_then(|v| v.as_f64())?;
-                        let ty = t?;
-                        (df > 0.0 && ty > 0.0).then_some(-df.ln() / ty)
-                    });
-                match (t, r) {
-                    (Some(ty), Some(rv)) if ty.is_finite() && ty > 0.0 && rv.is_finite() => {
-                        Some((ty, rv))
-                    }
-                    _ => None,
-                }
-            } else if let Some(arr) = p.as_array() {
-                let t = arr.first().and_then(|v| v.as_f64());
-                let r = arr.get(1).and_then(|v| v.as_f64());
-                match (t, r) {
-                    (Some(ty), Some(rv)) if ty.is_finite() && ty > 0.0 && rv.is_finite() => {
-                        Some((ty, rv))
-                    }
-                    _ => None,
-                }
-            } else {
-                None
-            };
-            if let Some(pair) = parsed {
-                pairs.push(pair);
-            }
-        }
-        if !pairs.is_empty() {
-            pairs.sort_by(|a, b| a.0.total_cmp(&b.0));
-            let (tenors, rates): (Vec<f64>, Vec<f64>) = pairs.into_iter().unzip();
-            return Some((tenors, rates));
-        }
-    }
+fn parse_rate_arrays(params: &Value) -> Option<(Vec<f64>, Vec<f64>)> {
+    let t_arr = params
+        .get("tenors_years")
+        .or_else(|| params.get("tenors"))?
+        .as_array()?;
+    let r_arr = params
+        .get("rates")
+        .or_else(|| params.get("zero_rates"))
+        .or_else(|| params.get("hazard_rates"))?
+        .as_array()?;
+    let tenors: Vec<f64> = t_arr.iter().filter_map(Value::as_f64).collect();
+    let rates: Vec<f64> = r_arr.iter().filter_map(Value::as_f64).collect();
+    (tenors.len() == rates.len() && !tenors.is_empty()).then_some((tenors, rates))
+}
 
-    None
+/// Production `curves.curve_snapshot.resolved_params` format:
+/// `{"pillars": [{"tenor_years": 0.25, "zero_rate": 0.14, ...}, ...]}` or `[[t, r], ...]`.
+fn parse_pillars(params: &Value) -> Option<(Vec<f64>, Vec<f64>)> {
+    let pillars = params.get("pillars")?.as_array()?;
+    let mut pairs: Vec<(f64, f64)> = pillars.iter().filter_map(parse_pillar).collect();
+    if pairs.is_empty() {
+        return None;
+    }
+    pairs.sort_by(|a, b| a.0.total_cmp(&b.0));
+    Some(pairs.into_iter().unzip())
+}
+
+/// One `(tenor, zero rate)` pillar; `None` if it is incomplete or not usable.
+fn parse_pillar(pillar: &Value) -> Option<(f64, f64)> {
+    let (t, r) = if let Some(obj) = pillar.as_object() {
+        let t = obj
+            .get("tenor_years")
+            .or_else(|| obj.get("tenor"))?
+            .as_f64()?;
+        let quoted = obj
+            .get("zero_rate")
+            .or_else(|| obj.get("rate"))
+            .or_else(|| obj.get("par_rate"))
+            .and_then(Value::as_f64);
+        let r = quoted.or_else(|| {
+            let df = obj.get("discount_factor")?.as_f64()?;
+            (df > 0.0 && t > 0.0).then_some(-df.ln() / t)
+        })?;
+        (t, r)
+    } else {
+        let arr = pillar.as_array()?;
+        (arr.first()?.as_f64()?, arr.get(1)?.as_f64()?)
+    };
+    (t.is_finite() && t > 0.0 && r.is_finite()).then_some((t, r))
 }
 
 #[cfg(test)]

@@ -2,7 +2,8 @@
 //!
 //! Credit hazard curves and CDS bootstrapping live canonically in `quant-credit`.
 
-use crate::{bootstrap_par_swap, CurveError, ZeroCurve};
+use crate::piecewise::log_linear_df;
+use crate::{bootstrap_par_swap, par_swap_zero, CurveError, ZeroCurve};
 
 /// Bootstrap a zero curve from OIS swap rates.
 pub fn bootstrap_ois(swap_tenors: &[f64], ois_rates: &[f64]) -> Result<ZeroCurve, CurveError> {
@@ -26,30 +27,7 @@ pub fn bootstrap_ruonia_ois(
 
     let mut tenors: Vec<f64> = Vec::with_capacity(sorted.len());
     let mut dfs: Vec<f64> = Vec::with_capacity(sorted.len());
-    let step = 1.0 / (pay_freq_per_year.max(1) as f64);
-
-    let interp_df = |ts: &[f64], ds: &[f64], t: f64| -> f64 {
-        if t <= 0.0 {
-            return 1.0;
-        }
-        if ts.is_empty() {
-            return 1.0;
-        }
-        if t <= ts[0] {
-            let z0 = -ds[0].ln() / ts[0];
-            return (-z0 * t).exp();
-        }
-        let last = ts.len() - 1;
-        if t >= ts[last] {
-            let zl = -ds[last].ln() / ts[last];
-            return (-zl * t).exp();
-        }
-        let i = ts.partition_point(|x| *x < t);
-        let (t0, t1) = (ts[i - 1], ts[i]);
-        let (ln0, ln1) = (ds[i - 1].ln(), ds[i].ln());
-        let w = (t - t0) / (t1 - t0);
-        (ln0 + w * (ln1 - ln0)).exp()
-    };
+    let step = 1.0 / f64::from(pay_freq_per_year.max(1));
 
     for (t, r) in sorted {
         if t <= 0.0 || !r.is_finite() {
@@ -60,21 +38,7 @@ pub fn bootstrap_ruonia_ois(
         let df_t = if t <= 1.0 + 1e-9 {
             1.0 / (1.0 + r * t)
         } else {
-            let mut annuity_prior = 0.0;
-            let mut cur = step;
-            while cur < t - 1e-9 {
-                annuity_prior += step * interp_df(&tenors, &dfs, cur);
-                cur += step;
-            }
-            let last_tau = (t - (cur - step)).max(1e-6);
-            let num = 1.0 - r * annuity_prior;
-            let den = 1.0 + r * last_tau;
-            if num <= 0.0 || den <= 0.0 {
-                return Err(CurveError::PillarMismatch(format!(
-                    "non-positive discount factor at tenor {t}"
-                )));
-            }
-            num / den
+            periodic_ois_df(&tenors, &dfs, t, r, step)?
         };
         tenors.push(t);
         dfs.push(df_t);
@@ -86,6 +50,31 @@ pub fn bootstrap_ruonia_ois(
         .map(|(t, df)| -df.ln() / t)
         .collect();
     ZeroCurve::new(tenors, zeros)
+}
+
+/// Discount factor at `t` that prices a periodic OIS at par, given the pillars before it.
+fn periodic_ois_df(
+    tenors: &[f64],
+    dfs: &[f64],
+    t: f64,
+    par: f64,
+    step: f64,
+) -> Result<f64, CurveError> {
+    let mut annuity_prior = 0.0;
+    let mut cur = step;
+    while cur < t - 1e-9 {
+        annuity_prior += step * log_linear_df(tenors, dfs, cur);
+        cur += step;
+    }
+    let last_tau = (t - (cur - step)).max(1e-6);
+    let num = 1.0 - par * annuity_prior;
+    let den = 1.0 + par * last_tau;
+    if num <= 0.0 || den <= 0.0 {
+        return Err(CurveError::PillarMismatch(format!(
+            "non-positive discount factor at tenor {t}"
+        )));
+    }
+    Ok(num / den)
 }
 
 /// Bootstrap a zero curve from deposit rates (short end) and swap
@@ -114,9 +103,7 @@ pub fn bootstrap_deposit_swap(
     let mut all_tenors: Vec<f64> = Vec::new();
     let mut all_zeros: Vec<f64> = Vec::new();
 
-    for i in 0..deposit_tenors.len() {
-        let t = deposit_tenors[i];
-        let r = deposit_rates[i];
+    for (&t, &r) in deposit_tenors.iter().zip(deposit_rates) {
         if t <= 0.0 {
             return Err(CurveError::PillarMismatch(
                 "deposit tenor must be positive".into(),
@@ -128,31 +115,15 @@ pub fn bootstrap_deposit_swap(
         all_zeros.push(z);
     }
 
-    for (i, &swap_t) in swap_tenors.iter().enumerate() {
-        let par = swap_rates[i];
-        let mut annuity = 0.0;
-        let mut prev_t = 0.0;
-
-        for j in 0..all_tenors.len() {
-            if all_tenors[j] >= swap_t {
-                break;
-            }
-            let tau = all_tenors[j] - prev_t;
-            let df = (-all_zeros[j] * all_tenors[j]).exp();
-            annuity += tau * df;
-            prev_t = all_tenors[j];
-        }
-
-        let tau_i = swap_t - prev_t;
-        let df_i = (1.0 - par * annuity) / (1.0 + par * tau_i);
-        if df_i <= 0.0 {
-            return Err(CurveError::PillarMismatch(format!(
-                "bootstrap produced non-positive DF at tenor {swap_t}"
-            )));
-        }
-        let z_i = -df_i.ln() / swap_t;
+    for (&swap_t, &par) in swap_tenors.iter().zip(swap_rates) {
+        let pillars = all_tenors.iter().copied().zip(all_zeros.iter().copied());
+        let prior = pillars.take_while(|&(tenor, _)| {
+            let reached = tenor >= swap_t;
+            !reached
+        });
+        let zero = par_swap_zero(swap_t, par, prior)?;
         all_tenors.push(swap_t);
-        all_zeros.push(z_i);
+        all_zeros.push(zero);
     }
 
     ZeroCurve::new(all_tenors, all_zeros)

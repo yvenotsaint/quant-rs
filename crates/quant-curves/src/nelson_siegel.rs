@@ -43,32 +43,12 @@ impl NelsonSiegelSvensson {
                 if (tau2 - tau1).abs() < 0.25 {
                     continue;
                 }
-                // Build 4x4 normal equations A * beta = b (with tiny ridge 1e-10 for stability)
-                let mut a = [[0.0_f64; 4]; 4];
-                let mut b = [0.0_f64; 4];
-                for &(t, y) in points {
-                    let t = t.max(1e-6);
-                    let x1 = t / tau1;
-                    let x2 = t / tau2;
-                    let e1 = (-x1).exp();
-                    let e2 = (-x2).exp();
-                    let f1 = (1.0 - e1) / x1;
-                    let f2 = (1.0 - e2) / x2;
-                    let phi = [1.0, f1, f1 - e1, f2 - e2];
-                    for r in 0..4 {
-                        b[r] += phi[r] * y;
-                        for c in 0..4 {
-                            a[r][c] += phi[r] * phi[c];
-                        }
-                    }
-                }
-                for i in 0..4 {
-                    a[i][i] += 1e-10;
-                }
-                let Some(beta) = solve_4x4(a, b) else {
+                let Some([beta0, beta1, beta2, beta3]) =
+                    solve_4x4(normal_equations(points, tau1, tau2))
+                else {
                     continue;
                 };
-                let cand = Self::new(beta[0], beta[1], beta[2], beta[3], tau1, tau2);
+                let cand = Self::new(beta0, beta1, beta2, beta3, tau1, tau2);
                 let sse: f64 = points
                     .iter()
                     .map(|&(t, y)| {
@@ -85,35 +65,68 @@ impl NelsonSiegelSvensson {
     }
 }
 
-fn solve_4x4(mut a: [[f64; 4]; 4], mut b: [f64; 4]) -> Option<[f64; 4]> {
-    for col in 0..4 {
-        let mut piv = col;
-        for row in (col + 1)..4 {
-            if a[row][col].abs() > a[piv][col].abs() {
-                piv = row;
+/// Four linear equations, each row holding its coefficients and then the right-hand side.
+type Equations = [[f64; 5]; 4];
+
+/// Normal equations for the betas, with a tiny ridge (1e-10) for stability.
+fn normal_equations(points: &[(f64, f64)], tau1: f64, tau2: f64) -> Equations {
+    let mut rows = [[0.0_f64; 5]; 4];
+    for &(tenor, y) in points {
+        let t = tenor.max(1e-6);
+        let x1 = t / tau1;
+        let x2 = t / tau2;
+        let e1 = (-x1).exp();
+        let e2 = (-x2).exp();
+        let f1 = (1.0 - e1) / x1;
+        let f2 = (1.0 - e2) / x2;
+        let [p0, p1, p2, p3] = [1.0, f1, f1 - e1, f2 - e2];
+        for (row, p) in rows.iter_mut().zip([p0, p1, p2, p3]) {
+            for (cell, q) in row.iter_mut().zip([p0, p1, p2, p3, y]) {
+                *cell += p * q;
             }
         }
-        if a[piv][col].abs() < 1e-14 {
+    }
+    for (i, row) in rows.iter_mut().enumerate() {
+        if let Some(diagonal) = row.get_mut(i) {
+            *diagonal += 1e-10;
+        }
+    }
+    rows
+}
+
+/// Gaussian elimination with partial pivoting; `None` if the system is singular.
+fn solve_4x4(mut rows: Equations) -> Option<[f64; 4]> {
+    for col in 0..4 {
+        let active = rows.get_mut(col..)?;
+        let mut pivot = 0;
+        let mut largest = active.first()?.get(col)?.abs();
+        for (i, row) in active.iter().enumerate() {
+            let size = row.get(col)?.abs();
+            if size > largest {
+                (pivot, largest) = (i, size);
+            }
+        }
+        if largest < 1e-14 {
             return None;
         }
-        a.swap(col, piv);
-        b.swap(col, piv);
-        let diag = a[col][col];
-        for row in (col + 1)..4 {
-            let factor = a[row][col] / diag;
-            for k in col..4 {
-                a[row][k] -= factor * a[col][k];
+        active.swap(0, pivot);
+        let (pivot_row, below) = active.split_first_mut()?;
+        let diag = *pivot_row.get(col)?;
+        for row in below {
+            let factor = *row.get(col)? / diag;
+            for (cell, p) in row.iter_mut().zip(pivot_row.iter()).skip(col) {
+                *cell -= factor * p;
             }
-            b[row] -= factor * b[col];
         }
     }
     let mut x = [0.0_f64; 4];
-    for i in (0..4).rev() {
-        let mut s = b[i];
-        for j in (i + 1)..4 {
-            s -= a[i][j] * x[j];
+    for (i, row) in rows.iter().enumerate().rev() {
+        let (coefficients, rhs) = row.split_at_checked(4)?;
+        let mut s = *rhs.first()?;
+        for (c, solved) in coefficients.iter().zip(&x).skip(i.saturating_add(1)) {
+            s -= c * solved;
         }
-        x[i] = s / a[i][i];
+        *x.get_mut(i)? = s / coefficients.get(i)?;
     }
     Some(x)
 }
