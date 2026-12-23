@@ -7,7 +7,7 @@ use serde_json::Value;
 use crate::cubic_curve::CubicZeroCurve;
 use crate::monotone_convex::MonotoneConvexCurve;
 use crate::nelson_siegel::NelsonSiegelSvensson;
-use crate::{Curve, CurveError, FlatCurve};
+use crate::{interpolate_pillars, Curve, CurveError, FlatCurve};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum RateCurveForStrp {
@@ -30,7 +30,12 @@ impl RateCurveForStrp {
         }
         match self {
             Self::Flat(c) => c.zero_rate(t),
-            Self::PiecewiseLinear { tenors, rates } => linear_interp(tenors, rates, t).unwrap_or(0.0),
+            Self::PiecewiseLinear { tenors, rates } => {
+                interpolate_pillars(tenors, rates, t).unwrap_or(0.0)
+            }
+            Self::PiecewiseLogLinear { tenors, rates } if tenors.len() == 1 => {
+                interpolate_pillars(tenors, rates, t).unwrap_or(0.0)
+            }
             Self::PiecewiseLogLinear { tenors, rates } => {
                 let ln_dfs: Vec<f64> = tenors.iter().zip(rates.iter()).map(|(ti, ri)| -ri * ti).collect();
                 let ln_df_t = linear_interp(tenors, &ln_dfs, t).unwrap_or(-0.05 * t);

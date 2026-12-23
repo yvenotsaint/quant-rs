@@ -8,6 +8,7 @@ All notable changes to `quant-rs` are documented in this file.
 - **`quant-math`:** `bisect` and `brent` return `MathError::Domain` when the function gives NaN. They could previously return a number that was not a root.
 
 ### Fixed
+- **`quant-curves`:** a curve with a single pillar applies that pillar's rate at every tenor. It returned 0% (5% for a hand-built log-linear curve), so nothing was discounted. This also covers cross-currency basis curves and tenor projections.
 - **`quant-engines`:** `FdBlackScholesBarrierEngine` priced on a grid far too coarse because of misplaced arguments. It now agrees with the closed form within its monitoring and grid error.
 - **`quant-engines`:** `FdBlackScholesBarrierEngine` includes the rebate, which it ignored before, and rejects a negative one.
 - **`payoff-dsl`:** a memory counter near `u32::MAX` no longer overflows. It panicked in debug builds and wrapped to a wrong coupon in release builds.

@@ -52,7 +52,7 @@ pub mod versioned;
 
 use chrono::NaiveDate;
 use pe_conventions::DayCountConvention;
-use quant_math::linear_interp;
+use quant_math::{linear_interp, MathError};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -130,6 +130,19 @@ impl Curve for FlatCurve {
     }
 }
 
+/// Linear between pillars and flat outside them; a single pillar applies at every tenor.
+pub(crate) fn interpolate_pillars(
+    tenors: &[f64],
+    values: &[f64],
+    t: f64,
+) -> Result<f64, MathError> {
+    match (tenors, values) {
+        ([_], [_]) if t.is_nan() => Ok(f64::NAN),
+        ([_], [value]) => Ok(*value),
+        _ => linear_interp(tenors, values, t),
+    }
+}
+
 /// Piecewise-linear zero curve. Pillars are (tenor-years, zero-rate) pairs.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ZeroCurve {
@@ -155,7 +168,7 @@ impl ZeroCurve {
 
 impl Curve for ZeroCurve {
     fn zero_rate(&self, t: f64) -> f64 {
-        linear_interp(&self.tenors, &self.rates, t).unwrap_or(0.0)
+        interpolate_pillars(&self.tenors, &self.rates, t).unwrap_or(0.0)
     }
 }
 
@@ -193,7 +206,7 @@ impl XccyBasisCurve {
 
     /// Basis spread at `t` years, in decimal (1e-4 per bp).
     pub fn basis(&self, t: f64) -> f64 {
-        linear_interp(&self.tenors, &self.basis_bp, t).unwrap_or(0.0) * 1e-4
+        interpolate_pillars(&self.tenors, &self.basis_bp, t).unwrap_or(0.0) * 1e-4
     }
 }
 

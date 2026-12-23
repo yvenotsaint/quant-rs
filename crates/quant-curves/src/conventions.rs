@@ -242,10 +242,9 @@ pub fn bootstrap_tenor_projection(
     basis_tenors: &[f64],
     basis_spreads: &[f64],
 ) -> Vec<(f64, f64)> {
-    use quant_math::linear_interp;
     let mut result = Vec::new();
     for (&t, &spread) in basis_tenors.iter().zip(basis_spreads.iter()) {
-        let ois_rate = linear_interp(ois_tenors, ois_rates, t).unwrap_or(0.0);
+        let ois_rate = crate::interpolate_pillars(ois_tenors, ois_rates, t).unwrap_or(0.0);
         result.push((t, ois_rate + spread));
     }
     result
