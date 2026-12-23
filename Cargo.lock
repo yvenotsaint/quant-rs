@@ -613,7 +613,7 @@ dependencies = [
 
 [[package]]
 name = "payoff-dsl"
-version = "0.1.0"
+version = "0.4.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -622,7 +622,7 @@ dependencies = [
 
 [[package]]
 name = "pe-conventions"
-version = "0.1.0"
+version = "0.4.0"
 dependencies = [
  "chrono",
  "serde",
@@ -706,7 +706,7 @@ dependencies = [
 
 [[package]]
 name = "ql-parity-tests"
-version = "0.1.0"
+version = "0.4.0"
 dependencies = [
  "chrono",
  "pe-conventions",
@@ -724,7 +724,7 @@ dependencies = [
 
 [[package]]
 name = "quant-calib"
-version = "0.1.0"
+version = "0.4.0"
 dependencies = [
  "rand",
  "thiserror",
@@ -732,7 +732,7 @@ dependencies = [
 
 [[package]]
 name = "quant-credit"
-version = "0.1.0"
+version = "0.4.0"
 dependencies = [
  "quant-curves",
  "rand",
@@ -743,7 +743,7 @@ dependencies = [
 
 [[package]]
 name = "quant-curves"
-version = "0.1.0"
+version = "0.4.0"
 dependencies = [
  "chrono",
  "pe-conventions",
@@ -756,7 +756,7 @@ dependencies = [
 
 [[package]]
 name = "quant-engines"
-version = "0.1.0"
+version = "0.4.0"
 dependencies = [
  "chrono",
  "payoff-dsl",
@@ -775,7 +775,7 @@ dependencies = [
 
 [[package]]
 name = "quant-instruments"
-version = "0.1.0"
+version = "0.4.0"
 dependencies = [
  "chrono",
  "payoff-dsl",
@@ -788,7 +788,7 @@ dependencies = [
 
 [[package]]
 name = "quant-market"
-version = "0.1.0"
+version = "0.4.0"
 dependencies = [
  "chrono",
  "quant-credit",
@@ -801,14 +801,14 @@ dependencies = [
 
 [[package]]
 name = "quant-math"
-version = "0.1.0"
+version = "0.4.0"
 dependencies = [
  "thiserror",
 ]
 
 [[package]]
 name = "quant-mc"
-version = "0.1.0"
+version = "0.4.0"
 dependencies = [
  "chrono",
  "criterion",
@@ -824,7 +824,7 @@ dependencies = [
 
 [[package]]
 name = "quant-models"
-version = "0.1.0"
+version = "0.4.0"
 dependencies = [
  "chrono",
  "quant-calib",
@@ -841,7 +841,7 @@ dependencies = [
 
 [[package]]
 name = "quant-payoffs"
-version = "0.1.0"
+version = "0.4.0"
 dependencies = [
  "payoff-dsl",
  "serde",
@@ -850,7 +850,7 @@ dependencies = [
 
 [[package]]
 name = "quant-pde"
-version = "0.1.0"
+version = "0.4.0"
 dependencies = [
  "criterion",
  "serde",
@@ -859,7 +859,7 @@ dependencies = [
 
 [[package]]
 name = "quant-rates-models"
-version = "0.1.0"
+version = "0.4.0"
 dependencies = [
  "chrono",
  "pe-conventions",
@@ -874,7 +874,7 @@ dependencies = [
 
 [[package]]
 name = "quant-risk"
-version = "0.1.0"
+version = "0.4.0"
 dependencies = [
  "quant-credit",
  "quant-curves",
@@ -887,7 +887,7 @@ dependencies = [
 
 [[package]]
 name = "quant-rs"
-version = "0.1.0"
+version = "0.4.0"
 dependencies = [
  "chrono",
  "payoff-dsl",
@@ -910,7 +910,7 @@ dependencies = [
 
 [[package]]
 name = "quant-surfaces"
-version = "0.1.0"
+version = "0.4.0"
 dependencies = [
  "chrono",
  "quant-calib",
@@ -923,7 +923,7 @@ dependencies = [
 
 [[package]]
 name = "quantlib-sys"
-version = "0.1.0"
+version = "0.4.0"
 dependencies = [
  "chrono",
  "cmake",
