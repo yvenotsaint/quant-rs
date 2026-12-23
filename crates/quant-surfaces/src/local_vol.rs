@@ -32,91 +32,31 @@ impl LocalVolSurface {
         v * v * t
     }
 
-    fn find_expiry_idx(&self, expiry: f64) -> Option<usize> {
-        if self.expiries.len() < 2 {
-            return Some(0);
-        }
-        if expiry <= self.expiries[0] {
-            return Some(0);
-        }
-        if let Some(&last) = self.expiries.last() {
-            if expiry >= last {
-                return Some(self.expiries.len() - 2);
-            }
-        }
-        for i in 0..self.expiries.len() - 1 {
-            if self.expiries[i] <= expiry && expiry <= self.expiries[i + 1] {
-                return Some(i);
-            }
-        }
-        None
-    }
-
-    fn find_strike_idx(&self, strike: f64) -> Option<usize> {
-        if self.strikes.len() < 2 {
-            return Some(0);
-        }
-        if strike <= self.strikes[0] {
-            return Some(0);
-        }
-        if let Some(&last) = self.strikes.last() {
-            if strike >= last {
-                return Some(self.strikes.len() - 2);
-            }
-        }
-        for i in 0..self.strikes.len() - 1 {
-            if self.strikes[i] <= strike && strike <= self.strikes[i + 1] {
-                return Some(i);
-            }
-        }
-        None
-    }
-
     fn lerp_w(&self, strike: f64, expiry: f64) -> f64 {
         if self.expiries.is_empty() || self.strikes.is_empty() || self.vols.is_empty() {
             return 0.0;
         }
-        if self.expiries.len() == 1 && self.strikes.len() == 1 {
-            return self.total_var(0, 0);
+        match (
+            Cell::find(&self.expiries, expiry),
+            Cell::find(&self.strikes, strike),
+        ) {
+            (None, None) => self.total_var(0, 0),
+            (None, Some(k)) => {
+                (1.0 - k.weight) * self.total_var(0, k.lo) + k.weight * self.total_var(0, k.hi)
+            }
+            (Some(t), None) => {
+                (1.0 - t.weight) * self.total_var(t.lo, 0) + t.weight * self.total_var(t.hi, 0)
+            }
+            (Some(t), Some(k)) => self.bilinear_w(&t, &k),
         }
-        if self.expiries.len() == 1 {
-            let si = self.find_strike_idx(strike).unwrap_or(0).min(self.strikes.len() - 2);
-            let k0 = self.strikes[si];
-            let k1 = self.strikes[si + 1];
-            let fk = if (k1 - k0).abs() < 1e-14 { 0.0 } else { ((strike - k0) / (k1 - k0)).clamp(0.0, 1.0) };
-            return (1.0 - fk) * self.total_var(0, si) + fk * self.total_var(0, si + 1);
-        }
-        if self.strikes.len() == 1 {
-            let ei = self.find_expiry_idx(expiry).unwrap_or(0).min(self.expiries.len() - 2);
-            let t0 = self.expiries[ei];
-            let t1 = self.expiries[ei + 1];
-            let ft = if (t1 - t0).abs() < 1e-14 { 0.0 } else { ((expiry - t0) / (t1 - t0)).clamp(0.0, 1.0) };
-            return (1.0 - ft) * self.total_var(ei, 0) + ft * self.total_var(ei + 1, 0);
-        }
+    }
 
-        let ei = self.find_expiry_idx(expiry).unwrap_or(0).min(self.expiries.len() - 2);
-        let si = self.find_strike_idx(strike).unwrap_or(0).min(self.strikes.len() - 2);
-
-        let t0 = self.expiries[ei];
-        let t1 = self.expiries[ei + 1];
-        let k0 = self.strikes[si];
-        let k1 = self.strikes[si + 1];
-
-        let w00 = self.total_var(ei, si);
-        let w10 = self.total_var(ei + 1, si);
-        let w01 = self.total_var(ei, si + 1);
-        let w11 = self.total_var(ei + 1, si + 1);
-
-        let ft = if (t1 - t0).abs() < 1e-14 {
-            0.0
-        } else {
-            ((expiry - t0) / (t1 - t0)).clamp(0.0, 1.0)
-        };
-        let fk = if (k1 - k0).abs() < 1e-14 {
-            0.0
-        } else {
-            ((strike - k0) / (k1 - k0)).clamp(0.0, 1.0)
-        };
+    fn bilinear_w(&self, t: &Cell, k: &Cell) -> f64 {
+        let w00 = self.total_var(t.lo, k.lo);
+        let w10 = self.total_var(t.hi, k.lo);
+        let w01 = self.total_var(t.lo, k.hi);
+        let w11 = self.total_var(t.hi, k.hi);
+        let (ft, fk) = (t.weight, k.weight);
 
         (1.0 - ft) * (1.0 - fk) * w00
             + ft * (1.0 - fk) * w10
@@ -140,15 +80,15 @@ impl LocalVolSurface {
         };
         let y = (k / fwd).ln();
 
-        let dy = if self.strikes.len() >= 2 {
-            let s0 = self.strikes[0].max(1e-12);
-            let s1 = self.strikes[1].max(1e-12);
+        let dy = if let [s0, s1, ..] = self.strikes.as_slice() {
+            let s0 = s0.max(1e-12);
+            let s1 = s1.max(1e-12);
             (s1 / s0).ln().abs().clamp(1e-4, 0.05)
         } else {
             0.01
         };
-        let dt = if self.expiries.len() >= 2 {
-            let raw = (self.expiries[1] - self.expiries[0]).abs();
+        let dt = if let [t0, t1, ..] = self.expiries.as_slice() {
+            let raw = (t1 - t0).abs();
             raw.clamp(1e-6, 0.05)
         } else {
             (t * 0.01).max(1e-6)
@@ -186,6 +126,43 @@ impl LocalVolSurface {
         let t = expiry.max(1e-12);
         let w = self.lerp_w(strike.max(1e-12), t).max(0.0);
         (w / t).sqrt()
+    }
+}
+
+/// Two neighbouring grid nodes and the weight of the upper one.
+struct Cell {
+    lo: usize,
+    hi: usize,
+    weight: f64,
+}
+
+impl Cell {
+    /// The cell containing `x`, or the nearest end cell. The first cell if `x` falls in none,
+    /// and `None` if the grid has fewer than two nodes.
+    fn find(grid: &[f64], x: f64) -> Option<Self> {
+        let (first, last) = (grid.first()?, grid.last()?);
+        let mut cells = grid.windows(2).enumerate();
+        let found = if x <= *first {
+            None
+        } else if x >= *last {
+            cells.next_back()
+        } else {
+            cells.find(|(_, nodes)| matches!(nodes, [x0, x1] if *x0 <= x && x <= *x1))
+        };
+        let (lo, nodes) = found.or_else(|| grid.windows(2).enumerate().next())?;
+        let &[x0, x1] = nodes else {
+            return None;
+        };
+        let weight = if (x1 - x0).abs() < 1e-14 {
+            0.0
+        } else {
+            ((x - x0) / (x1 - x0)).clamp(0.0, 1.0)
+        };
+        Some(Self {
+            lo,
+            hi: lo.saturating_add(1),
+            weight,
+        })
     }
 }
 

@@ -38,11 +38,7 @@ fn erf(x: f64) -> f64 {
 /// Check butterfly spread (convexity of call prices in strike) and calendar spread
 /// (call prices non-decreasing in expiry) arbitrage using the median strike as forward proxy.
 pub fn check_arbitrage(strikes: &[f64], vols_by_expiry: &[(f64, Vec<f64>)]) -> ArbCheckResult {
-    let forward = if strikes.is_empty() {
-        100.0
-    } else {
-        strikes[strikes.len() / 2]
-    };
+    let forward = strikes.get(strikes.len() / 2).copied().unwrap_or(100.0);
     check_arbitrage_with_forward(strikes, vols_by_expiry, forward)
 }
 
@@ -52,67 +48,74 @@ pub fn check_arbitrage_with_forward(
     vols_by_expiry: &[(f64, Vec<f64>)],
     forward: f64,
 ) -> ArbCheckResult {
-    let mut max_butterfly = 0.0_f64;
-    let mut butterfly_arb = false;
-    let mut max_calendar = 0.0_f64;
-    let mut calendar_arb = false;
+    let butterfly = max_violation(
+        vols_by_expiry
+            .iter()
+            .flat_map(|(expiry, vols)| butterfly_violations(strikes, *expiry, vols, forward)),
+    );
+    let calendar = max_violation(vols_by_expiry.iter().enumerate().flat_map(|(i, near)| {
+        vols_by_expiry
+            .iter()
+            .skip(i)
+            .skip(1)
+            .flat_map(move |far| calendar_violations(strikes, near, far, forward))
+    }));
 
-    for &(expiry, ref vols) in vols_by_expiry {
-        if strikes.len() < 3 || vols.len() < 3 {
-            continue;
-        }
-        for i in 1..strikes.len() - 1 {
-            let k0 = strikes[i - 1];
-            let k1 = strikes[i];
-            let k2 = strikes[i + 1];
-            let c0 = black_call_price(forward, k0, expiry, vols[i - 1]);
-            let c1 = black_call_price(forward, k1, expiry, vols[i]);
-            let c2 = black_call_price(forward, k2, expiry, vols[i + 1]);
+    ArbCheckResult {
+        butterfly_arb: butterfly.is_some(),
+        calendar_arb: calendar.is_some(),
+        max_butterfly_violation: butterfly.unwrap_or(0.0),
+        max_calendar_violation: calendar.unwrap_or(0.0),
+    }
+}
 
+/// The largest violation above the tolerance, if there is one.
+fn max_violation(violations: impl Iterator<Item = f64>) -> Option<f64> {
+    violations.filter(|v| *v > 1e-10).reduce(f64::max)
+}
+
+/// How far call prices fall short of convexity at each inner strike that has quotes on both sides.
+fn butterfly_violations(strikes: &[f64], expiry: f64, vols: &[f64], forward: f64) -> Vec<f64> {
+    let quotes: Vec<(f64, f64)> = strikes
+        .iter()
+        .zip(vols)
+        .map(|(&k, &vol)| (k, black_call_price(forward, k, expiry, vol)))
+        .collect();
+    quotes
+        .windows(3)
+        .filter_map(|window| {
+            let &[(k0, c0), (k1, c1), (k2, c2)] = window else {
+                return None;
+            };
             let dk0 = k1 - k0;
             let dk1 = k2 - k1;
             if dk0 <= 0.0 || dk1 <= 0.0 {
-                continue;
+                return None;
             }
-
             let fwd_slope = (c2 - c1) / dk1;
             let bwd_slope = (c1 - c0) / dk0;
-            let convexity = fwd_slope - bwd_slope;
+            Some(-(fwd_slope - bwd_slope))
+        })
+        .collect()
+}
 
-            if convexity < -1e-10 {
-                butterfly_arb = true;
-                max_butterfly = max_butterfly.max(-convexity);
-            }
-        }
+/// How much more a call costs at the near expiry than at the far one, at each quoted strike.
+fn calendar_violations(
+    strikes: &[f64],
+    (t1, vols1): &(f64, Vec<f64>),
+    (t2, vols2): &(f64, Vec<f64>),
+    forward: f64,
+) -> Vec<f64> {
+    if t2 <= t1 {
+        return Vec::new();
     }
-
-    for i in 0..vols_by_expiry.len() {
-        for j in i + 1..vols_by_expiry.len() {
-            let (t1, ref vols1) = vols_by_expiry[i];
-            let (t2, ref vols2) = vols_by_expiry[j];
-            if t2 <= t1 {
-                continue;
-            }
-            for (si, &k) in strikes.iter().enumerate() {
-                if si >= vols1.len() || si >= vols2.len() {
-                    continue;
-                }
-                let c1 = black_call_price(forward, k, t1, vols1[si]);
-                let c2 = black_call_price(forward, k, t2, vols2[si]);
-                if c1 - c2 > 1e-10 {
-                    calendar_arb = true;
-                    max_calendar = max_calendar.max(c1 - c2);
-                }
-            }
-        }
-    }
-
-    ArbCheckResult {
-        butterfly_arb,
-        calendar_arb,
-        max_butterfly_violation: max_butterfly,
-        max_calendar_violation: max_calendar,
-    }
+    strikes
+        .iter()
+        .zip(vols1.iter().zip(vols2))
+        .map(|(&k, (&v1, &v2))| {
+            black_call_price(forward, k, *t1, v1) - black_call_price(forward, k, *t2, v2)
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -149,5 +152,18 @@ mod tests {
         let vols_by_expiry = vec![(0.25, vols_short), (1.0, vols_long)];
         let result = check_arbitrage(&strikes, &vols_by_expiry);
         assert!(result.calendar_arb, "should detect calendar arbitrage");
+    }
+
+    #[test]
+    fn checks_only_the_strikes_that_have_quotes() {
+        let strikes = [90.0, 100.0, 110.0, 120.0, 130.0];
+        let short_row = vec![(1.0, vec![0.2, 0.6, 0.2])];
+        let same_quotes = check_arbitrage_with_forward(&strikes[..3], &short_row, 100.0);
+        let result = check_arbitrage_with_forward(&strikes, &short_row, 100.0);
+        assert!(result.butterfly_arb);
+        assert_eq!(
+            result.max_butterfly_violation,
+            same_quotes.max_butterfly_violation
+        );
     }
 }

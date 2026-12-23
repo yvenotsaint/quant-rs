@@ -36,36 +36,35 @@ fn lin_interp(x: f64, xs: &[f64], ys: &[f64]) -> Option<f64> {
     if xs.is_empty() || ys.len() != xs.len() || !x.is_finite() {
         return None;
     }
-    if x <= xs[0] {
-        return Some(ys[0]);
+    let (first_x, last_x) = (xs.first()?, xs.last()?);
+    if x <= *first_x {
+        return ys.first().copied();
     }
-    if x >= xs[xs.len() - 1] {
-        return Some(ys[ys.len() - 1]);
+    if x >= *last_x {
+        return ys.last().copied();
     }
-    for i in 0..xs.len() - 1 {
-        if x >= xs[i] && x <= xs[i + 1] {
-            let w = if (xs[i + 1] - xs[i]).abs() > 1e-12 {
-                (x - xs[i]) / (xs[i + 1] - xs[i])
-            } else {
-                0.0
-            };
-            return Some(ys[i] + w * (ys[i + 1] - ys[i]));
+    xs.windows(2).zip(ys.windows(2)).find_map(|cell| {
+        let (&[x0, x1], &[y0, y1]) = cell else {
+            return None;
+        };
+        if !(x >= x0 && x <= x1) {
+            return None;
         }
-    }
-    None
+        let w = if (x1 - x0).abs() > 1e-12 {
+            (x - x0) / (x1 - x0)
+        } else {
+            0.0
+        };
+        Some(y0 + w * (y1 - y0))
+    })
 }
 
-fn atm_from_slice(forward: f64, points: &[(f64, f64)]) -> Option<f64> {
-    let mut strikes: Vec<f64> = points.iter().map(|p| p.0).collect();
-    let mut vols: Vec<f64> = points.iter().map(|p| p.1).collect();
-    let order: Vec<usize> = (0..strikes.len())
-        .filter(|&i| strikes[i] > 0.0 && vols[i].is_finite() && vols[i] > 0.0)
-        .collect();
-    if order.is_empty() {
-        return None;
-    }
-    strikes = order.iter().map(|&i| strikes[i]).collect();
-    vols = order.iter().map(|&i| vols[i]).collect();
+fn atm_from_slice(forward: f64, points: &[MarketVolPoint]) -> Option<f64> {
+    let (strikes, vols): (Vec<f64>, Vec<f64>) = points
+        .iter()
+        .filter(|p| p.strike > 0.0 && p.iv.is_finite() && p.iv > 0.0)
+        .map(|p| (p.strike, p.iv))
+        .unzip();
     lin_interp(forward, &strikes, &vols)
 }
 
@@ -99,7 +98,7 @@ fn evaluate_fit(
         if sl.points.is_empty() {
             continue;
         }
-        n_slices += 1;
+        n_slices = n_slices.saturating_add(1);
         let surf = ParametricSmile::new(params, sl.forward);
         for pt in &sl.points {
             let model = surf.implied_vol(pt.strike, sl.t_years);
@@ -108,7 +107,7 @@ fn evaluate_fit(
             sse += w * err * err;
             wsum += w;
             max_err = max_err.max(err.abs());
-            n += 1;
+            n = n.saturating_add(1);
         }
     }
     let rmse = if wsum > 0.0 {
@@ -193,11 +192,8 @@ fn grid_search_smile(
 
 fn median_forward(slices: &[MarketVolSlice]) -> f64 {
     let mut fs: Vec<f64> = slices.iter().map(|s| s.forward).filter(|f| *f > 0.0).collect();
-    if fs.is_empty() {
-        return 100.0;
-    }
     fs.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-    fs[fs.len() / 2]
+    fs.get(fs.len() / 2).copied().unwrap_or(100.0)
 }
 
 /// Fit PARAMETRIC_SMILE to MOEX-style vol slices.
@@ -210,8 +206,7 @@ pub fn fit_parametric_smile(slices: &[MarketVolSlice]) -> Result<ParametricFitRe
 
     let mut term_slices = Vec::new();
     for sl in slices {
-        let pts: Vec<(f64, f64)> = sl.points.iter().map(|p| (p.strike, p.iv)).collect();
-        let Some(atm) = atm_from_slice(sl.forward, &pts) else {
+        let Some(atm) = atm_from_slice(sl.forward, &sl.points) else {
             continue;
         };
         term_slices.push(TermSlice {

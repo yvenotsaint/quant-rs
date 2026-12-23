@@ -54,48 +54,83 @@ pub fn calibrate_ssvi_surface(
         return Err(SurfaceError::CalibrationFailed("empty input".into()));
     }
 
-    let mut slices: Vec<SliceFit> = Vec::with_capacity(expiries.len());
+    let slices = expiries
+        .iter()
+        .enumerate()
+        .map(|(i, &expiry)| {
+            let forward = forwards.get(i).copied().unwrap_or(100.0);
+            let (_, vols) = market_vols.get(i).ok_or_else(|| {
+                SurfaceError::CalibrationFailed(format!("no vols for expiry {expiry}"))
+            })?;
+            fit_slice(expiry, forward, vols)
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    ensure_atm_variance_non_decreasing(&slices)?;
 
-    for (i, &expiry) in expiries.iter().enumerate() {
-        let forward = forwards.get(i).copied().unwrap_or(100.0);
-        let vols = if i < market_vols.len() {
-            &market_vols[i].1
-        } else {
-            return Err(SurfaceError::CalibrationFailed(format!(
-                "no vols for expiry {expiry}"
-            )));
-        };
+    let (eta, lambda) = fit_power_law(&slices)?;
+    let result: Vec<Ssvi> = slices
+        .iter()
+        .map(|s| {
+            let slice = s.ssvi(eta, lambda);
+            Ssvi {
+                phi: slice.phi.max(0.0),
+                ..slice
+            }
+        })
+        .collect();
 
-        let input = SviCalibInput {
-            forward,
-            expiry,
-            market_vols: vols.clone(),
-        };
+    ensure_butterfly_free(&result)?;
 
-        let result = calibrate_svi(&input)?;
+    Ok(result)
+}
 
-        // Convert SVI params to SSVI
-        let theta = result.a + result.b * result.sigma * (1.0 + result.rho * result.rho).sqrt();
-        let rho = result.rho.clamp(-0.9999, 0.9999);
-
-        slices.push(SliceFit {
-            expiry,
-            forward,
-            theta: theta.max(1e-12),
-            rho,
-            vols: vols.clone(),
-        });
+impl SliceFit {
+    /// The SSVI slice for the power law phi(theta) = eta * theta^(-lambda).
+    fn ssvi(&self, eta: f64, lambda: f64) -> Ssvi {
+        Ssvi {
+            theta: self.theta,
+            phi: eta * self.theta.max(1e-12).powf(-lambda),
+            rho: self.rho,
+            eta,
+            lambda,
+            forward: self.forward,
+            expiry: self.expiry,
+        }
     }
+}
 
-    // Necessary (but not sufficient) calendar-arbitrage screen, valid
-    // regardless of how rho varies across slices: ATM total variance
-    // theta(T) must be non-decreasing in T. The smile-wide sufficient
-    // condition is not checked because it requires a single constant rho,
-    // which this per-expiry-rho calibration does not provide.
+/// Stage 1: fit one expiry with raw SVI and convert it to theta and rho.
+fn fit_slice(
+    expiry: f64,
+    forward: f64,
+    vols: &[(f64, f64)],
+) -> Result<SliceFit, SurfaceError> {
+    let input = SviCalibInput {
+        forward,
+        expiry,
+        market_vols: vols.to_vec(),
+    };
+    let result = calibrate_svi(&input)?;
+    let theta = result.a + result.b * result.sigma * (1.0 + result.rho * result.rho).sqrt();
+
+    Ok(SliceFit {
+        expiry,
+        forward,
+        theta: theta.max(1e-12),
+        rho: result.rho.clamp(-0.9999, 0.9999),
+        vols: input.market_vols,
+    })
+}
+
+/// Necessary (but not sufficient) calendar-arbitrage screen, valid
+/// regardless of how rho varies across slices: ATM total variance
+/// theta(T) must be non-decreasing in T. The smile-wide sufficient
+/// condition is not checked because it requires a single constant rho,
+/// which this per-expiry-rho calibration does not provide.
+fn ensure_atm_variance_non_decreasing(slices: &[SliceFit]) -> Result<(), SurfaceError> {
     let mut ordered: Vec<&SliceFit> = slices.iter().collect();
     ordered.sort_by(|a, b| a.expiry.total_cmp(&b.expiry));
-    for pair in ordered.windows(2) {
-        let (earlier, later) = (pair[0], pair[1]);
+    for (earlier, later) in ordered.iter().zip(ordered.iter().skip(1)) {
         if later.theta < earlier.theta {
             return Err(SurfaceError::CalibrationFailed(format!(
                 "calendar arbitrage: ATM total variance decreases from theta={:.6} at expiry {} to theta={:.6} at expiry {}",
@@ -103,8 +138,12 @@ pub fn calibrate_ssvi_surface(
             )));
         }
     }
+    Ok(())
+}
 
-    // Joint power-law fit. A 2-D problem does not need default-scale DE:
+/// Stage 2: fit (eta, lambda) jointly across every slice.
+fn fit_power_law(slices: &[SliceFit]) -> Result<(f64, f64), SurfaceError> {
+    // A 2-D problem does not need default-scale DE:
     // 20 members x 150 generations (~3k objective evaluations) resolves
     // (eta, lambda) far below any quotable vol precision.
     let config = DiffEvolConfig {
@@ -115,59 +154,31 @@ pub fn calibrate_ssvi_surface(
         ..Default::default()
     };
     let tol = config.tol;
-    let fitted = differential_evolution(
-        |params| {
-            let (eta, lambda) = (params[0], params[1]);
-            slices
-                .iter()
-                .map(|s| {
-                    let phi = eta * s.theta.max(1e-12).powf(-lambda);
-                    let slice = Ssvi {
-                        theta: s.theta,
-                        phi,
-                        rho: s.rho,
-                        eta,
-                        lambda,
-                        forward: s.forward,
-                        expiry: s.expiry,
-                    };
-                    s.vols
-                        .iter()
-                        .map(|&(k, v)| (slice.implied_vol(k, s.expiry) - v).powi(2))
-                        .sum::<f64>()
-                })
-                .sum()
-        },
-        &[(0.001, 5.0), (0.0, 1.0)],
-        config,
-    )?;
+    let squared_error = |params: &[f64]| {
+        let &[eta, lambda] = params else {
+            return f64::NAN;
+        };
+        slices
+            .iter()
+            .map(|s| {
+                let slice = s.ssvi(eta, lambda);
+                s.vols
+                    .iter()
+                    .map(|&(k, v)| (slice.implied_vol(k, s.expiry) - v).powi(2))
+                    .sum::<f64>()
+            })
+            .sum()
+    };
+    let fitted = differential_evolution(squared_error, &[(0.001, 5.0), (0.0, 1.0)], config)?;
 
-    if !fitted.converged {
-        return Err(SurfaceError::DidNotConverge {
+    match fitted.params.as_slice() {
+        &[eta, lambda] if fitted.converged => Ok((eta, lambda)),
+        _ => Err(SurfaceError::DidNotConverge {
             generations: fitted.generations,
             tol,
             fitness: fitted.fitness,
-        });
+        }),
     }
-
-    let (eta, lambda) = (fitted.params[0], fitted.params[1]);
-
-    let result: Vec<Ssvi> = slices
-        .iter()
-        .map(|s| Ssvi {
-            theta: s.theta,
-            phi: (eta * s.theta.max(1e-12).powf(-lambda)).max(0.0),
-            rho: s.rho,
-            eta,
-            lambda,
-            forward: s.forward,
-            expiry: s.expiry,
-        })
-        .collect();
-
-    ensure_butterfly_free(&result)?;
-
-    Ok(result)
 }
 
 /// Per-slice butterfly-arbitrage screen (Gatheral-Jacquier 2014,

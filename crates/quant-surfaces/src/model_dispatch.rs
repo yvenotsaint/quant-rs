@@ -47,6 +47,12 @@ struct ParametricSmileJson {
     vol_cap: Option<f64>,
 }
 
+fn set(dst: &mut f64, value: Option<f64>) {
+    if let Some(v) = value {
+        *dst = v;
+    }
+}
+
 fn f64_at(v: &Value, key: &str) -> Option<f64> {
     v.get(key).and_then(|x| x.as_f64())
 }
@@ -58,36 +64,16 @@ pub fn parametric_smile_from_json(params: &Value) -> Option<ParametricSmileParam
 
     if let Ok(parsed) = serde_json::from_value::<ParametricSmileJson>(block.clone()) {
         let mut p = ParametricSmileParams::default();
-        if let Some(v) = parsed.short {
-            p.short = v;
-        }
-        if let Some(v) = parsed.long.or(parsed.long_vol) {
-            p.long = v;
-        }
-        if let Some(v) = parsed.skew {
-            p.skew = v;
-        }
-        if let Some(v) = parsed.curve {
-            p.curve = v;
-        }
-        if let Some(v) = parsed.speed {
-            p.speed = v;
-        }
-        if let Some(v) = parsed.eps_skew {
-            p.eps_skew = v;
-        }
-        if let Some(v) = parsed.eps_curve {
-            p.eps_curve = v;
-        }
-        if let Some(v) = parsed.ref_spot {
-            p.ref_spot = v;
-        }
-        if let Some(v) = parsed.vol_floor {
-            p.vol_floor = v;
-        }
-        if let Some(v) = parsed.vol_cap {
-            p.vol_cap = v;
-        }
+        set(&mut p.short, parsed.short);
+        set(&mut p.long, parsed.long.or(parsed.long_vol));
+        set(&mut p.skew, parsed.skew);
+        set(&mut p.curve, parsed.curve);
+        set(&mut p.speed, parsed.speed);
+        set(&mut p.eps_skew, parsed.eps_skew);
+        set(&mut p.eps_curve, parsed.eps_curve);
+        set(&mut p.ref_spot, parsed.ref_spot);
+        set(&mut p.vol_floor, parsed.vol_floor);
+        set(&mut p.vol_cap, parsed.vol_cap);
         return Some(p);
     }
 
@@ -161,47 +147,8 @@ pub fn vol_surface_for_strp_from_snapshot(
         }
     }
 
-    if mt == "SSVI" {
-        if let Some(ssvi) = parse_ssvi_surface(params, forward) {
-            return VolSurfaceForStrp::Ssvi(ssvi);
-        }
-    }
-
-    if mt == "SABR" {
-        if let Some(slices) = parse_sabr_slices(params, forward) {
-            if !slices.is_empty() {
-                return VolSurfaceForStrp::SabrSlices(slices);
-            }
-        }
-        if let Some(s) = parse_single_sabr(params, forward) {
-            return VolSurfaceForStrp::SabrSlices(vec![s]);
-        }
-    }
-
-    if mt == "SABR_SHIFTED" || mt == "SHIFTED_SABR" {
-        if let Some(slices) = parse_shifted_sabr_slices(params, forward) {
-            return VolSurfaceForStrp::ShiftedSabrSlices(slices);
-        }
-    }
-
-    if mt == "SVI" {
-        if let Some(slices) = parse_svi_slices(params, forward) {
-            return VolSurfaceForStrp::SviSlices(slices);
-        }
-    }
-
-    if mt == "LOCAL_VOL" || mt == "LOCAL_VOL_GRID" {
-        if let Some(lv) = parse_local_vol(params, forward) {
-            return VolSurfaceForStrp::LocalVol(lv);
-        }
-    }
-
-    if mt == "VANNA_VOLGA" {
-        let sigma = f64_at(params, "atm_vol")
-            .or_else(|| f64_at(params, "sigma"))
-            .or_else(|| f64_at(params, "vol"))
-            .unwrap_or(0.25);
-        return VolSurfaceForStrp::Flat { sigma };
+    if let Some(surface) = surface_from_model_type(&mt, params, forward) {
+        return surface;
     }
 
     let sigma = params
@@ -211,6 +158,31 @@ pub fn vol_surface_for_strp_from_snapshot(
         .and_then(|v| v.as_f64())
         .unwrap_or(0.25);
     VolSurfaceForStrp::Flat { sigma }
+}
+
+/// `None` for an unknown model type, or if its parameters are missing.
+fn surface_from_model_type(mt: &str, params: &Value, forward: f64) -> Option<VolSurfaceForStrp> {
+    match mt {
+        "SSVI" => parse_ssvi_surface(params, forward).map(VolSurfaceForStrp::Ssvi),
+        "SABR" => parse_sabr_slices(params, forward)
+            .or_else(|| parse_single_sabr(params, forward).map(|s| vec![s]))
+            .map(VolSurfaceForStrp::SabrSlices),
+        "SABR_SHIFTED" | "SHIFTED_SABR" => {
+            parse_shifted_sabr_slices(params, forward).map(VolSurfaceForStrp::ShiftedSabrSlices)
+        }
+        "SVI" => parse_svi_slices(params, forward).map(VolSurfaceForStrp::SviSlices),
+        "LOCAL_VOL" | "LOCAL_VOL_GRID" => {
+            parse_local_vol(params, forward).map(VolSurfaceForStrp::LocalVol)
+        }
+        "VANNA_VOLGA" => {
+            let sigma = f64_at(params, "atm_vol")
+                .or_else(|| f64_at(params, "sigma"))
+                .or_else(|| f64_at(params, "vol"))
+                .unwrap_or(0.25);
+            Some(VolSurfaceForStrp::Flat { sigma })
+        }
+        _ => None,
+    }
 }
 
 fn parse_sabr_slices(params: &Value, default_forward: f64) -> Option<Vec<SabrSliceForStrp>> {

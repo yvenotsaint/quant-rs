@@ -1,3 +1,4 @@
+use crate::nelder_mead::{count, minimize};
 use crate::{Sabr, SurfaceError};
 
 /// Input for SABR calibration.
@@ -17,21 +18,22 @@ pub struct SabrCalibResult {
     pub max_error: f64,
 }
 
-struct Params {
-    alpha: f64,
-    rho: f64,
-    nu: f64,
-}
+/// `[alpha, rho, nu]`
+type Params = [f64; 3];
 
-fn ssr(params: &Params, input: &SabrCalibInput) -> f64 {
-    let sabr = Sabr {
-        alpha: params.alpha,
+fn sabr_from([alpha, rho, nu]: Params, input: &SabrCalibInput) -> Sabr {
+    Sabr {
+        alpha,
         beta: input.beta,
-        rho: params.rho,
-        nu: params.nu,
+        rho,
+        nu,
         forward: input.forward,
         expiry: input.expiry,
-    };
+    }
+}
+
+fn ssr(params: Params, input: &SabrCalibInput) -> f64 {
+    let sabr = sabr_from(params, input);
     input
         .market_vols
         .iter()
@@ -54,7 +56,7 @@ pub fn calibrate_sabr(input: &SabrCalibInput) -> Result<SabrCalibResult, Surface
     }
 
     let alpha_init =
-        input.market_vols.iter().map(|&(_, v)| v).sum::<f64>() / input.market_vols.len() as f64;
+        input.market_vols.iter().map(|&(_, v)| v).sum::<f64>() / count(&input.market_vols);
     let alpha_init = alpha_init * input.forward.powf(1.0 - input.beta);
 
     let initial = [
@@ -64,125 +66,25 @@ pub fn calibrate_sabr(input: &SabrCalibInput) -> Result<SabrCalibResult, Surface
         [alpha_init.max(0.01) * 0.8, -0.3, 0.6],
     ];
 
-    let mut vertices: Vec<(Params, f64)> = initial
-        .iter()
-        .map(|v| {
-            let p = Params {
-                alpha: v[0],
-                rho: v[1],
-                nu: v[2],
-            };
-            let f = ssr(&p, input);
-            (p, f)
-        })
-        .collect();
+    let project =
+        |[alpha, rho, nu]: Params| [alpha.max(1e-6), rho.clamp(-0.999, 0.999), nu.max(1e-6)];
+    let best = minimize(initial, project, |p| ssr(p, input), 2000)
+        .ok_or_else(|| SurfaceError::CalibrationFailed("empty simplex".into()))?;
 
-    let max_iter = 2000;
-
-    for _ in 0..max_iter {
-        vertices.sort_by(|a, b| a.1.total_cmp(&b.1));
-
-        let best_alpha = vertices[0].0.alpha;
-        let best_rho = vertices[0].0.rho;
-        let best_nu = vertices[0].0.nu;
-        let best_f = vertices[0].1;
-        let worst_idx = vertices.len() - 1;
-        let second_worst_idx = vertices.len() - 2;
-
-        let n = vertices.len();
-        let centroid = {
-            let mut ca = 0.0;
-            let mut cr = 0.0;
-            let mut cn = 0.0;
-            for i in 0..n - 1 {
-                ca += vertices[i].0.alpha;
-                cr += vertices[i].0.rho;
-                cn += vertices[i].0.nu;
-            }
-            let d = (n - 1) as f64;
-            Params {
-                alpha: ca / d,
-                rho: cr / d,
-                nu: cn / d,
-            }
-        };
-
-        let reflect = |factor: f64| -> (Params, f64) {
-            let a = centroid.alpha + factor * (centroid.alpha - vertices[worst_idx].0.alpha);
-            let r = centroid.rho + factor * (centroid.rho - vertices[worst_idx].0.rho);
-            let nn = centroid.nu + factor * (centroid.nu - vertices[worst_idx].0.nu);
-            let a = a.max(1e-6);
-            let r = r.clamp(-0.999, 0.999);
-            let nn = nn.max(1e-6);
-            let p = Params {
-                alpha: a,
-                rho: r,
-                nu: nn,
-            };
-            let f = ssr(&p, input);
-            (p, f)
-        };
-
-        let (reflected, f_reflected) = reflect(1.0);
-
-        if f_reflected < vertices[second_worst_idx].1 && f_reflected >= best_f {
-            vertices[worst_idx] = (reflected, f_reflected);
-        } else if f_reflected < best_f {
-            let (expanded, f_expanded) = reflect(2.0);
-            if f_expanded < f_reflected {
-                vertices[worst_idx] = (expanded, f_expanded);
-            } else {
-                vertices[worst_idx] = (reflected, f_reflected);
-            }
-        } else {
-            let (contracted, f_contracted) = reflect(-0.5);
-            if f_contracted < vertices[worst_idx].1 {
-                vertices[worst_idx] = (contracted, f_contracted);
-            } else {
-                for i in 1..vertices.len() {
-                    vertices[i].0.alpha = best_alpha + 0.5 * (vertices[i].0.alpha - best_alpha);
-                    vertices[i].0.rho = best_rho + 0.5 * (vertices[i].0.rho - best_rho);
-                    vertices[i].0.nu = best_nu + 0.5 * (vertices[i].0.nu - best_nu);
-                    vertices[i].1 = ssr(&vertices[i].0, input);
-                }
-            }
-        }
-
-        let spread = {
-            let f_best = vertices[0].1;
-            let f_worst = vertices[worst_idx].1;
-            (f_worst - f_best).abs()
-        };
-        if spread < 1e-14 {
-            break;
-        }
-    }
-
-    vertices.sort_by(|a, b| a.1.total_cmp(&b.1));
-    let best = &vertices[0];
-
-    let max_err = input
+    let sabr = sabr_from(best.x, input);
+    let max_error = input
         .market_vols
         .iter()
-        .map(|&(k, mkt)| {
-            let sabr = Sabr {
-                alpha: best.0.alpha,
-                beta: input.beta,
-                rho: best.0.rho,
-                nu: best.0.nu,
-                forward: input.forward,
-                expiry: input.expiry,
-            };
-            (sabr.lognormal_vol(k) - mkt).abs()
-        })
+        .map(|&(k, mkt)| (sabr.lognormal_vol(k) - mkt).abs())
         .fold(0.0_f64, f64::max);
 
+    let [alpha, rho, nu] = best.x;
     Ok(SabrCalibResult {
-        alpha: best.0.alpha,
-        rho: best.0.rho.clamp(-0.999, 0.999),
-        nu: best.0.nu,
-        ssr: best.1,
-        max_error: max_err,
+        alpha,
+        rho: rho.clamp(-0.999, 0.999),
+        nu,
+        ssr: best.cost,
+        max_error,
     })
 }
 
