@@ -11,6 +11,9 @@ All notable changes to `quant-rs` are documented in this file.
 - **`quant-market`:** two panics are gone. No other result changes.
   - A `TimeRoll` past the supported date range returns `MarketError::InvalidBump`.
   - `CorrelationMatrix::get` returns `None` when `values` lacks the entry.
+- **`quant-payoffs`:** `Payoff::evaluate_path` discounts `DigitalCashOrNothing`, `Autocallable`, `Basket` and `WorstOf`. **This changes their results** unless the rate is 0.
+  - It ignored the rate for these four. With a rate of 10% over the path, a digital paying 100 was worth 100 and is now worth 90.48.
+  - If you discount the result yourself, remove that step or pass a rate of 0.
 
 ## [v0.5.0] - 2026-12-23
 

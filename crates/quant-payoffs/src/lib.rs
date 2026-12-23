@@ -160,7 +160,8 @@ impl Payoff {
     /// Evaluate against a full price path (multi-step).
     /// `path`: observed prices at each time step (including t=0).
     /// `observation_indices`: which path indices are observation dates.
-    /// `r`: risk-free rate for discounting.
+    /// `r`: continuously compounded rate over the whole path, so the annual rate times the
+    /// length of the path in years. Every cash flow is discounted from its date to `path[0]`.
     pub fn evaluate_path(&self, path: &[f64], observation_indices: &[usize], r: f64) -> f64 {
         let last_step = path.len().saturating_sub(1);
         let n_steps = count_to_f64(last_step.max(1));
@@ -204,17 +205,17 @@ impl Payoff {
                 redemption: *redemption,
             }
             .evaluate(path, observation_indices, df_at),
-            Payoff::WorstOf { kind, strike, .. } => kind.intrinsic(terminal, *strike),
+            Payoff::WorstOf { kind, strike, .. } => kind.intrinsic(terminal, *strike) * df_end,
             Payoff::DigitalCashOrNothing { .. }
             | Payoff::Autocallable { .. }
-            | Payoff::Basket { .. } => self.evaluate_terminal(terminal),
+            | Payoff::Basket { .. } => self.evaluate_terminal(terminal) * df_end,
         }
     }
 
     /// Evaluate against multi-asset paths for Basket/WorstOf payoffs.
     /// `multi_paths`: one path per underlier, each of same length.
     ///
-    /// Other payoff types use the first path, without discounting. Returns 0.0 without paths.
+    /// Other payoff types use the first path. Nothing is discounted. Returns 0.0 without paths.
     pub fn evaluate_multi_asset_path(
         &self,
         multi_paths: &[Vec<f64>],
@@ -410,6 +411,45 @@ mod tests {
         let result = p.evaluate_path(&path, &[], 0.0);
         // Average = (100+105+95+110)/4 = 102.5
         assert!((result - 2.5).abs() < 1e-10);
+    }
+
+    /// Payoffs that depend only on the last price are worth its payoff, discounted.
+    #[test]
+    fn terminal_payoffs_are_discounted() {
+        let kind = CallPut::Call;
+        let strike = 100.0;
+        let payoffs = [
+            Payoff::Vanilla { kind, strike },
+            Payoff::DigitalCashOrNothing {
+                kind,
+                strike,
+                rebate: 7.0,
+            },
+            Payoff::Autocallable {
+                barrier: 105.0,
+                coupon: 0.08,
+                memory: false,
+            },
+            Payoff::Basket {
+                kind,
+                weights: vec![0.6, 0.4],
+                strike,
+            },
+            Payoff::WorstOf {
+                kind,
+                weights: vec![0.5, 0.5],
+                strike,
+            },
+        ];
+        for payoff in payoffs {
+            let undiscounted = payoff.evaluate_terminal(120.0);
+            assert!(undiscounted > 0.0);
+            for r in [0.0, 0.1, -0.02] {
+                let pv = payoff.evaluate_path(&[100.0, 90.0, 120.0], &[1, 2], r);
+                let expected = undiscounted * (-r).exp();
+                assert!((pv - expected).abs() < 1e-12, "{payoff:?} at {r}: {pv}");
+            }
+        }
     }
 
     #[test]
