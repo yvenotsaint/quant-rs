@@ -74,12 +74,6 @@
       "clippy::indexing_slicing": 19,
       "clippy::too_many_lines": 1
     },
-    "quant-surfaces": {
-      "clippy::arithmetic_side_effects": 48,
-      "clippy::as_conversions": 4,
-      "clippy::indexing_slicing": 137,
-      "clippy::too_many_lines": 8
-    },
     "quantlib-sys": {
       "clippy::arithmetic_side_effects": 2,
       "clippy::as_conversions": 1,
@@ -92,6 +86,6 @@
   "schema_version": 1,
   "scope": "workspace",
   "standard": "CR-RUST-STD 1.0 (50 LoC CR-003)",
-  "total": 1227,
-  "updated_utc": "2026-12-23T07:02:05Z"
+  "total": 1030,
+  "updated_utc": "2026-12-23T08:11:46Z"
 }

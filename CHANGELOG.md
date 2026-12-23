@@ -4,6 +4,11 @@ All notable changes to `quant-rs` are documented in this file.
 
 ## [Unreleased]
 
+### Fixed
+- **`quant-surfaces`:** two cases return a result instead of panicking. No other result changes.
+  - `VolSurfaceForStrp` gives NaN when it has no SABR or SVI slices, or when a NaN time in the SSVI term structure leaves no neighbouring points.
+  - `check_arbitrage` and `check_arbitrage_with_forward` skip strikes that have no quote. The calendar check already did.
+
 ## [v0.4.0] - 2026-12-23
 
 A correctness release. Several prices and rates change for the same inputs, so read the next section before upgrading. No public item was added, removed or changed.

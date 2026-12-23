@@ -1,3 +1,4 @@
+use crate::nelder_mead::{count, minimize};
 use crate::SurfaceError;
 
 /// Input for SVI calibration.
@@ -17,20 +18,15 @@ pub struct SviCalibResult {
     pub ssr: f64,
 }
 
-struct SviParams {
-    a: f64,
-    b: f64,
-    rho: f64,
-    m: f64,
-    sigma: f64,
+/// `[a, b, rho, m, sigma]`
+type SviParams = [f64; 5];
+
+fn svi_total_var([a, b, rho, m, sigma]: SviParams, k: f64) -> f64 {
+    let dk = k - m;
+    a + b * (rho * dk + (dk * dk + sigma * sigma).sqrt())
 }
 
-fn svi_total_var(p: &SviParams, k: f64) -> f64 {
-    let dk = k - p.m;
-    p.a + p.b * (p.rho * dk + (dk * dk + p.sigma * p.sigma).sqrt())
-}
-
-fn ssr_svi(params: &SviParams, input: &SviCalibInput) -> f64 {
+fn ssr_svi(params: SviParams, input: &SviCalibInput) -> f64 {
     input
         .market_vols
         .iter()
@@ -56,163 +52,37 @@ pub fn calibrate_svi(input: &SviCalibInput) -> Result<SviCalibResult, SurfaceErr
         .iter()
         .map(|&(_, v)| v * v * input.expiry)
         .sum::<f64>()
-        / input.market_vols.len() as f64;
+        / count(&input.market_vols);
 
     // Full-rank 5D simplex requires n + 1 = 6 vertices
     let initial = [
-        SviParams {
-            a: avg_var * 0.5,
-            b: 0.1,
-            rho: -0.3,
-            m: 0.0,
-            sigma: 0.2,
-        },
-        SviParams {
-            a: avg_var * 0.3,
-            b: 0.05,
-            rho: -0.5,
-            m: 0.01,
-            sigma: 0.3,
-        },
-        SviParams {
-            a: avg_var * 0.7,
-            b: 0.15,
-            rho: 0.0,
-            m: -0.01,
-            sigma: 0.15,
-        },
-        SviParams {
-            a: avg_var * 0.4,
-            b: 0.08,
-            rho: -0.1,
-            m: 0.0,
-            sigma: 0.25,
-        },
-        SviParams {
-            a: avg_var * 0.6,
-            b: 0.12,
-            rho: -0.4,
-            m: 0.03,
-            sigma: 0.18,
-        },
-        SviParams {
-            a: avg_var * 0.45,
-            b: 0.20,
-            rho: 0.2,
-            m: -0.03,
-            sigma: 0.35,
-        },
+        [avg_var * 0.5, 0.1, -0.3, 0.0, 0.2],
+        [avg_var * 0.3, 0.05, -0.5, 0.01, 0.3],
+        [avg_var * 0.7, 0.15, 0.0, -0.01, 0.15],
+        [avg_var * 0.4, 0.08, -0.1, 0.0, 0.25],
+        [avg_var * 0.6, 0.12, -0.4, 0.03, 0.18],
+        [avg_var * 0.45, 0.20, 0.2, -0.03, 0.35],
     ];
+    let project = |[a, b, rho, m, sigma]: SviParams| {
+        [
+            a,
+            b.max(1e-8),
+            rho.clamp(-0.999, 0.999),
+            m,
+            sigma.max(1e-6),
+        ]
+    };
+    let best = minimize(initial, project, |p| ssr_svi(p, input), 3000)
+        .ok_or_else(|| SurfaceError::CalibrationFailed("empty simplex".into()))?;
 
-    let mut vertices: Vec<(SviParams, f64)> = initial
-        .into_iter()
-        .map(|p| {
-            let f = ssr_svi(&p, input);
-            (p, f)
-        })
-        .collect();
-
-    let max_iter = 3000;
-
-    for _ in 0..max_iter {
-        vertices.sort_by(|a, b| a.1.total_cmp(&b.1));
-
-        let n = vertices.len();
-        let worst_idx = n - 1;
-        let second_worst_idx = n - 2;
-
-        let centroid = {
-            let mut ca = 0.0;
-            let mut cb = 0.0;
-            let mut cr = 0.0;
-            let mut cm = 0.0;
-            let mut cs = 0.0;
-            for i in 0..n - 1 {
-                ca += vertices[i].0.a;
-                cb += vertices[i].0.b;
-                cr += vertices[i].0.rho;
-                cm += vertices[i].0.m;
-                cs += vertices[i].0.sigma;
-            }
-            let d = (n - 1) as f64;
-            SviParams {
-                a: ca / d,
-                b: cb / d,
-                rho: cr / d,
-                m: cm / d,
-                sigma: cs / d,
-            }
-        };
-
-        let reflect = |factor: f64| -> (SviParams, f64) {
-            let a = centroid.a + factor * (centroid.a - vertices[worst_idx].0.a);
-            let b = centroid.b + factor * (centroid.b - vertices[worst_idx].0.b);
-            let rho = centroid.rho + factor * (centroid.rho - vertices[worst_idx].0.rho);
-            let m = centroid.m + factor * (centroid.m - vertices[worst_idx].0.m);
-            let sigma = centroid.sigma + factor * (centroid.sigma - vertices[worst_idx].0.sigma);
-            let p = SviParams {
-                a,
-                b: b.max(1e-8),
-                rho: rho.clamp(-0.999, 0.999),
-                m,
-                sigma: sigma.max(1e-6),
-            };
-            let f = ssr_svi(&p, input);
-            (p, f)
-        };
-
-        let (reflected, f_reflected) = reflect(1.0);
-
-        if f_reflected < vertices[second_worst_idx].1 && f_reflected >= vertices[0].1 {
-            vertices[worst_idx] = (reflected, f_reflected);
-        } else if f_reflected < vertices[0].1 {
-            let (expanded, f_expanded) = reflect(2.0);
-            if f_expanded < f_reflected {
-                vertices[worst_idx] = (expanded, f_expanded);
-            } else {
-                vertices[worst_idx] = (reflected, f_reflected);
-            }
-        } else {
-            let (contracted, f_contracted) = reflect(-0.5);
-            if f_contracted < vertices[worst_idx].1 {
-                vertices[worst_idx] = (contracted, f_contracted);
-            } else {
-                let b_a = vertices[0].0.a;
-                let b_b = vertices[0].0.b;
-                let b_rho = vertices[0].0.rho;
-                let b_m = vertices[0].0.m;
-                let b_sigma = vertices[0].0.sigma;
-                for i in 1..vertices.len() {
-                    vertices[i].0.a = b_a + 0.5 * (vertices[i].0.a - b_a);
-                    vertices[i].0.b = b_b + 0.5 * (vertices[i].0.b - b_b);
-                    vertices[i].0.rho = b_rho + 0.5 * (vertices[i].0.rho - b_rho);
-                    vertices[i].0.m = b_m + 0.5 * (vertices[i].0.m - b_m);
-                    vertices[i].0.sigma = b_sigma + 0.5 * (vertices[i].0.sigma - b_sigma);
-                    vertices[i].1 = ssr_svi(&vertices[i].0, input);
-                }
-            }
-        }
-
-        let spread = {
-            let f_best = vertices[0].1;
-            let f_worst = vertices[worst_idx].1;
-            (f_worst - f_best).abs()
-        };
-        if spread < 1e-14 {
-            break;
-        }
-    }
-
-    vertices.sort_by(|a, b| a.1.total_cmp(&b.1));
-    let best = &vertices[0];
-
+    let [a, b, rho, m, sigma] = best.x;
     Ok(SviCalibResult {
-        a: best.0.a,
-        b: best.0.b,
-        rho: best.0.rho.clamp(-0.999, 0.999),
-        m: best.0.m,
-        sigma: best.0.sigma.max(1e-6),
-        ssr: best.1,
+        a,
+        b,
+        rho: rho.clamp(-0.999, 0.999),
+        m,
+        sigma: sigma.max(1e-6),
+        ssr: best.cost,
     })
 }
 

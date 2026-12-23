@@ -70,48 +70,24 @@ impl VolSurfaceForStrp {
         match self {
             Self::Flat { sigma } => *sigma,
             Self::Parametric(p) => p.atm_vol(t),
-            Self::SabrSlices(slices) => {
-                let (lo_idx, hi_idx) = slice_bounds(slices, t, |s| s.expiry_years);
-                let s_lo = &slices[lo_idx];
-                let s_hi = &slices[hi_idx];
-                let atm_lo = sabr_at_slice(s_lo).lognormal_vol(s_lo.forward);
-                let atm_hi = sabr_at_slice(s_hi).lognormal_vol(s_hi.forward);
-                variance_interp(
-                    atm_lo,
-                    s_lo.expiry_years,
-                    atm_hi,
-                    s_hi.expiry_years,
-                    t,
-                )
-            }
-            Self::ShiftedSabrSlices(slices) => {
-                let (lo_idx, hi_idx) = slice_bounds(slices, t, |s| s.expiry_years);
-                let s_lo = &slices[lo_idx];
-                let s_hi = &slices[hi_idx];
-                let atm_lo = shifted_sabr_at_slice(s_lo).lognormal_vol(s_lo.forward);
-                let atm_hi = shifted_sabr_at_slice(s_hi).lognormal_vol(s_hi.forward);
-                variance_interp(
-                    atm_lo,
-                    s_lo.expiry_years,
-                    atm_hi,
-                    s_hi.expiry_years,
-                    t,
-                )
-            }
-            Self::SviSlices(slices) => {
-                let (lo_idx, hi_idx) = slice_bounds(slices, t, |s| s.expiry_years);
-                let s_lo = &slices[lo_idx];
-                let s_hi = &slices[hi_idx];
-                let atm_lo = svi_at_slice(s_lo).implied_vol(s_lo.forward, s_lo.expiry_years);
-                let atm_hi = svi_at_slice(s_hi).implied_vol(s_hi.forward, s_hi.expiry_years);
-                variance_interp(
-                    atm_lo,
-                    s_lo.expiry_years,
-                    atm_hi,
-                    s_hi.expiry_years,
-                    t,
-                )
-            }
+            Self::SabrSlices(slices) => interp_slices(
+                slices,
+                t,
+                |s| s.expiry_years,
+                |s| sabr_at_slice(s).lognormal_vol(s.forward),
+            ),
+            Self::ShiftedSabrSlices(slices) => interp_slices(
+                slices,
+                t,
+                |s| s.expiry_years,
+                |s| shifted_sabr_at_slice(s).lognormal_vol(s.forward),
+            ),
+            Self::SviSlices(slices) => interp_slices(
+                slices,
+                t,
+                |s| s.expiry_years,
+                |s| svi_at_slice(s).implied_vol(s.forward, s.expiry_years),
+            ),
             Self::Ssvi(surf) => {
                 let theta_t = interp_linear(&surf.atm_term_structure, t);
                 (theta_t / t).max(1e-6).sqrt()
@@ -130,66 +106,58 @@ impl VolSurfaceForStrp {
                 let smile = ParametricSmile::new(p.clone(), forward);
                 smile.implied_vol(strike, t)
             }
-            Self::SabrSlices(slices) => {
-                let (lo_idx, hi_idx) = slice_bounds(slices, t, |s| s.expiry_years);
-                let s_lo = &slices[lo_idx];
-                let s_hi = &slices[hi_idx];
-                let v_lo = {
-                    let mut s = sabr_at_slice(s_lo);
-                    s.forward = forward;
-                    s.lognormal_vol(strike)
-                };
-                let v_hi = {
-                    let mut s = sabr_at_slice(s_hi);
-                    s.forward = forward;
-                    s.lognormal_vol(strike)
-                };
-                variance_interp(v_lo, s_lo.expiry_years, v_hi, s_hi.expiry_years, t)
-            }
-            Self::ShiftedSabrSlices(slices) => {
-                let (lo_idx, hi_idx) = slice_bounds(slices, t, |s| s.expiry_years);
-                let s_lo = &slices[lo_idx];
-                let s_hi = &slices[hi_idx];
-                let v_lo = {
-                    let mut s = shifted_sabr_at_slice(s_lo);
-                    s.forward = forward;
-                    s.lognormal_vol(strike)
-                };
-                let v_hi = {
-                    let mut s = shifted_sabr_at_slice(s_hi);
-                    s.forward = forward;
-                    s.lognormal_vol(strike)
-                };
-                variance_interp(v_lo, s_lo.expiry_years, v_hi, s_hi.expiry_years, t)
-            }
-            Self::SviSlices(slices) => {
-                let (lo_idx, hi_idx) = slice_bounds(slices, t, |s| s.expiry_years);
-                let s_lo = &slices[lo_idx];
-                let s_hi = &slices[hi_idx];
-                let v_lo = {
-                    let mut s = svi_at_slice(s_lo);
-                    s.forward = forward;
-                    s.implied_vol(strike, s_lo.expiry_years)
-                };
-                let v_hi = {
-                    let mut s = svi_at_slice(s_hi);
-                    s.forward = forward;
-                    s.implied_vol(strike, s_hi.expiry_years)
-                };
-                variance_interp(v_lo, s_lo.expiry_years, v_hi, s_hi.expiry_years, t)
-            }
-            Self::Ssvi(surf) => {
-                let theta_t = interp_linear(&surf.atm_term_structure, t);
-                let phi = surf.eta * theta_t.powf(-surf.lambda);
-                let k = moneyness.ln();
-                let rho = surf.rho.clamp(-0.9999, 0.9999);
-                let pk = phi * k;
-                let discriminant = (pk + rho).powi(2) + (1.0 - rho * rho);
-                let w = theta_t / 2.0 * (1.0 + rho * pk + discriminant.sqrt());
-                (w.max(0.0) / t).sqrt()
-            }
+            Self::SabrSlices(slices) => interp_slices(
+                slices,
+                t,
+                |s| s.expiry_years,
+                |s| {
+                    let sabr = Sabr {
+                        forward,
+                        ..sabr_at_slice(s)
+                    };
+                    sabr.lognormal_vol(strike)
+                },
+            ),
+            Self::ShiftedSabrSlices(slices) => interp_slices(
+                slices,
+                t,
+                |s| s.expiry_years,
+                |s| {
+                    let sabr = ShiftedSabr {
+                        forward,
+                        ..shifted_sabr_at_slice(s)
+                    };
+                    sabr.lognormal_vol(strike)
+                },
+            ),
+            Self::SviSlices(slices) => interp_slices(
+                slices,
+                t,
+                |s| s.expiry_years,
+                |s| {
+                    let svi = Svi {
+                        forward,
+                        ..svi_at_slice(s)
+                    };
+                    svi.implied_vol(strike, s.expiry_years)
+                },
+            ),
+            Self::Ssvi(surf) => surf.vol_at_moneyness(moneyness, t),
             Self::LocalVol(lv) => lv.implied_vol_from_grid(strike, t),
         }
+    }
+}
+
+impl SsviSurface {
+    fn vol_at_moneyness(&self, moneyness: f64, t: f64) -> f64 {
+        let theta_t = interp_linear(&self.atm_term_structure, t);
+        let phi = self.eta * theta_t.powf(-self.lambda);
+        let k = moneyness.ln();
+        let rho = self.rho.clamp(-0.9999, 0.9999);
+        let pk = phi * k;
+        let discriminant = (pk + rho).powi(2) + (1.0 - rho * rho);
+        let w = theta_t / 2.0 * (1.0 + rho * pk + discriminant.sqrt());
+        (w.max(0.0) / t).sqrt()
     }
 }
 
@@ -228,16 +196,19 @@ fn svi_at_slice(s: &SviSliceForStrp) -> Svi {
     }
 }
 
-fn slice_bounds<T, F: Fn(&T) -> f64>(slices: &[T], t: f64, expiry: F) -> (usize, usize) {
-    if slices.is_empty() {
-        return (0, 0);
-    }
-    if slices.len() == 1 {
-        return (0, 0);
-    }
-    let i = slices.partition_point(|s| expiry(s) < t).min(slices.len() - 1);
-    let lo = if i == 0 { 0 } else { i - 1 };
-    (lo, i.min(slices.len() - 1))
+/// Interpolate total variance between the slices around `t`. NaN if there are no slices.
+fn interp_slices<S>(
+    slices: &[S],
+    t: f64,
+    expiry: impl Fn(&S) -> f64,
+    vol: impl Fn(&S) -> f64,
+) -> f64 {
+    let last = slices.len().saturating_sub(1);
+    let hi = slices.partition_point(|s| expiry(s) < t).min(last);
+    let (Some(s_lo), Some(s_hi)) = (slices.get(hi.saturating_sub(1)), slices.get(hi)) else {
+        return f64::NAN;
+    };
+    variance_interp(vol(s_lo), expiry(s_lo), vol(s_hi), expiry(s_hi), t)
 }
 
 fn variance_interp(v_lo: f64, t_lo: f64, v_hi: f64, t_hi: f64, t: f64) -> f64 {
@@ -250,21 +221,23 @@ fn variance_interp(v_lo: f64, t_lo: f64, v_hi: f64, t_hi: f64, t: f64) -> f64 {
     (var_t / t).max(1e-8).sqrt()
 }
 
+/// Zero without points, and NaN if a NaN time leaves `t` without a pair of neighbours.
 fn interp_linear(points: &[(f64, f64)], t: f64) -> f64 {
-    if points.is_empty() {
+    let (Some(&(first_t, first_v)), Some(&(last_t, last_v))) = (points.first(), points.last())
+    else {
         return 0.0;
+    };
+    if t <= first_t {
+        return first_v;
     }
-    if t <= points[0].0 {
-        return points[0].1;
+    if t >= last_t {
+        return last_v;
     }
-    if let Some(&(last_t, last_v)) = points.last() {
-        if t >= last_t {
-            return last_v;
-        }
-    }
-    let i = points.partition_point(|(x, _)| *x < t) - 1;
-    let (t0, v0) = points[i];
-    let (t1, v1) = points[i + 1];
+    let hi = points.partition_point(|(x, _)| *x < t);
+    let lo = hi.checked_sub(1).and_then(|lo| points.get(lo));
+    let (Some(&(t0, v0)), Some(&(t1, v1))) = (lo, points.get(hi)) else {
+        return f64::NAN;
+    };
     v0 + (v1 - v0) * (t - t0) / (t1 - t0)
 }
 
@@ -317,5 +290,22 @@ mod tests {
         let s = VolSurfaceForStrp::SabrSlices(sample_sabr_slices());
         let v_mid = s.atm_vol_at(0.75);
         assert!(v_mid.is_finite() && v_mid > 0.0);
+    }
+
+    #[test]
+    fn surface_without_slices_gives_nan() {
+        for surface in [
+            VolSurfaceForStrp::SabrSlices(vec![]),
+            VolSurfaceForStrp::ShiftedSabrSlices(vec![]),
+            VolSurfaceForStrp::SviSlices(vec![]),
+        ] {
+            assert!(surface.atm_vol_at(1.0).is_nan());
+            assert!(surface.vol_at_moneyness(0.9, 1.0, 100.0).is_nan());
+        }
+    }
+
+    #[test]
+    fn nan_time_in_the_atm_term_structure_gives_nan() {
+        assert!(interp_linear(&[(f64::NAN, 0.04)], 1.0).is_nan());
     }
 }
