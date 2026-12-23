@@ -4,18 +4,58 @@ All notable changes to `quant-rs` are documented in this file.
 
 ## [Unreleased]
 
-### Fixed
-- **`quant-surfaces`:** `calibrate_ssvi_surface` recovers surfaces with skew. **This changes its results**, and those of local vols built from it.
-  - The at-the-money variance came from a wrong formula, and the correlation from a raw SVI fit that often got stuck. Each expiry is now fitted directly with an SSVI slice.
-  - For quotes from an exact surface with a 20% at-the-money vol and correlation -0.7, the 1-year at-the-money vol was 17.5% and is now 20%.
-  - Many inputs that failed with a false calendar arbitrage or convergence error now calibrate.
-- **`quant-surfaces`:** `calibrate_svi` finds the best fit instead of often stopping at a poor one. **This changes its results.**
-  - Quotes from an exact SVI smile are now recovered. The old fit could miss them by more than 30 vol points.
-  - The fitted wings respect Lee's moment bound, `b * (1 + |rho|) <= 2`. They had no limit before.
-  - NaN or infinite quotes, and strikes or forwards that are not positive, now return an error instead of meaningless parameters.
-- **`quant-surfaces`:** two cases return a result instead of panicking. No other result changes.
-  - `VolSurfaceForStrp` gives NaN when it has no SABR or SVI slices, or when a NaN time in the SSVI term structure leaves no neighbouring points.
-  - `check_arbitrage` and `check_arbitrage_with_forward` skip strikes that have no quote. The calendar check already did.
+## [v0.5.0] - 2026-12-23
+
+A correctness release for `quant-surfaces`. `calibrate_ssvi_surface` and `calibrate_svi` give different, more accurate results for the same inputs. No public item was added, removed or changed, and the other crates have no code changes.
+
+v0.4.0 and earlier versions have both calibration problems, although the v0.4.0 notes do not mention them.
+
+### Results that change for the same inputs
+
+**`calibrate_ssvi_surface`: surfaces with skew.** Affects everyone who uses it, and local vols built from its surfaces with `ssvi_to_local_vol`. The at-the-money variance came from a wrong formula, and the correlation from a raw SVI fit that often got stuck. Exact SSVI surfaces are now recovered.
+
+Quotes at strikes 70 to 130 from an exact surface with a 20% at-the-money vol, expiries 0.5 and 1 year. The vols are for 1 year:
+
+| True correlation | Fitted correlation, v0.4.0 | v0.5.0 | At-the-money vol, v0.4.0 | v0.5.0 |
+|---:|---:|---:|---:|---:|
+| 0 | 0.057 | 0.000 | 20.04% | 20.00% |
+| -0.3 | -0.356 | -0.300 | 19.63% | 20.00% |
+| -0.5 | -0.999 | -0.500 | 19.65% | 20.00% |
+| -0.7 | -0.997 | -0.700 | 17.52% | 20.00% |
+| -0.9 | -0.999 | -0.900 | 57.93% | 20.00% |
+
+Many surfaces that failed with a false calendar arbitrage or convergence error now calibrate. Some inputs with corrupted quotes, such as a vol 50 times too large, now return an error instead of a surface.
+
+**`calibrate_svi`: poor fits.** Affects everyone who uses it. The search often stopped early, sometimes at a flat line. It now finds the best fit, and exact SVI smiles are recovered.
+
+Quotes at strikes 70 to 130 from an exact smile with expiry 0.05 years, `a = 0.001`, `b = 0.0335`, `rho = -0.5`, `m = 0`, `sigma = 0.1`:
+
+| Strike | Quote | Fit, v0.4.0 | Fit, v0.5.0 |
+|---:|---:|---:|---:|
+| 70 | 62.30% | 40.17% | 62.30% |
+| 100 | 29.51% | 40.17% | 29.51% |
+| 130 | 34.69% | 40.17% | 34.69% |
+
+- **Wing limit.** The fit now keeps `b * (1 + |rho|)` at or below 2, Lee's moment bound. Steeper wings always allow arbitrage. A smile that needs steeper wings is fitted slightly less closely than before.
+- **Outside the quoted strikes.** With noisy quotes the wings can be further off than in v0.4.0, because a closer fit also follows the noise. Do not rely on a raw SVI fit far outside its quotes.
+- **Time.** A fit takes about twice as long, roughly 0.2 ms.
+
+**Invalid inputs:**
+- `calibrate_svi` returns `SurfaceError::CalibrationFailed` for NaN or infinite quotes, and for strikes or forwards that are not positive. It used to return NaN parameters, or a fit that included the meaningless quote.
+- `VolSurfaceForStrp` gives NaN instead of panicking when it has no SABR or SVI slices, or when a NaN time in the SSVI term structure leaves no neighbouring points.
+- `check_arbitrage` and `check_arbitrage_with_forward` skip strikes that have no quote instead of panicking. The calendar check already did.
+
+### Upgrade steps
+1. **Cargo version.** If your dependency has a `version` key, set it to `"0.5"`. If you depend on a git tag alone, change the tag.
+2. **Source code.** Nothing needs to change to compile.
+3. **Handle new errors.** Remove unusable quotes before calling `calibrate_svi`. One bad strike now fails the whole call.
+4. **Refresh stored values.** Recalibrate saved SSVI and SVI parameters, and rebuild local vols and prices that came from them. Remove any workaround for the old fits.
+
+### Known problems, not fixed
+The known problems listed under v0.4.0 all still apply.
+
+### Internal
+- `quant-surfaces` now follows the stricter coding standard that is enforced by lints. Apart from the changes above, randomised comparisons with v0.4.0 found bit-identical results.
 
 ## [v0.4.0] - 2026-12-23
 
