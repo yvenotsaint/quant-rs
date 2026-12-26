@@ -4,6 +4,14 @@ All notable changes to `quant-rs` are documented in this file.
 
 ## [Unreleased]
 
+## [payoff-dsl v0.4.1] - 2026-12-27
+
+Only `payoff-dsl` is released; the other crates stay at 0.4.0.
+
+### Fixed
+- **`payoff-dsl`:** `ProtectedPrincipalParticipation` redeems at `max(floor, K + alpha * (perf - K))`, up to the cap. **This changes the result for notes protected below the strike.** With protection at the strike nothing changes.
+  - It paid `floor + alpha * max(0, perf - K)`. A note with a 70% floor, a 100% strike and full participation paid 70% when the basket ended at 100%, and now pays 100%.
+
 ## [v0.4.0] - 2026-12-23
 
 A correctness release. Several prices and rates change for the same inputs, so read the next section before upgrading. No public item was added, removed or changed.
