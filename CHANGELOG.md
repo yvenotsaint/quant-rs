@@ -5,6 +5,8 @@ All notable changes to `quant-rs` are documented in this file.
 ## [Unreleased]
 
 ### Fixed
+- **`payoff-dsl`:** `ProtectedPrincipalParticipation` redeems at `max(floor, K + alpha * (perf - K))`, up to the cap. **This changes the result for notes protected below the strike.** With protection at the strike nothing changes.
+  - It paid `floor + alpha * max(0, perf - K)`. A note with a 70% floor, a 100% strike and full participation paid 70% when the basket ended at 100%, and now pays 100%.
 - **`quant-credit`:** `bootstrap_hazard_from_cds` returns `CreditError::BootstrapFailed` when a tenor, spread, recovery or zero rate is NaN. It used to return a hazard rate of 5.0 (500%) for that tenor.
 - **`quant-credit`:** missing input gives NaN instead of a panic. No other result changes.
   - This covers a `HazardCurve` with fewer hazard rates than tenors, a defaulted name without a notional, and default times without idiosyncratic factors.

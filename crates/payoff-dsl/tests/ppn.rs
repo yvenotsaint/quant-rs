@@ -114,3 +114,26 @@ fn test_ppn_uncapped_high_performance() {
         .unwrap();
     assert!((cfs[0].amount - 3000.0).abs() < 1e-6);
 }
+
+/// Redemption is `max(floor, K + alpha * (perf - K))`: it follows the basket below the strike
+/// until the floor binds.
+#[test]
+fn redemption_follows_the_basket_between_floor_and_strike() {
+    for (perf, expected) in [(0.5, 700.0), (0.8, 800.0), (1.0, 1000.0), (1.3, 1300.0)] {
+        let cfs = ppn_payoff(BasketOp::EqualWeightedBasketAverage, 1.0, None, 0.7, 2)
+            .evaluate(&two_asset_path(365, perf, perf))
+            .unwrap();
+        assert!((cfs[0].amount - expected).abs() < 1e-6, "{perf}");
+    }
+}
+
+/// With full protection the participation below the strike never shows.
+#[test]
+fn full_protection_pays_par_below_the_strike() {
+    for perf in [0.2, 0.9, 1.0] {
+        let cfs = ppn_payoff(BasketOp::BestOf, 1.2, Some(1.5), 1.0, 2)
+            .evaluate(&two_asset_path(365, perf, perf))
+            .unwrap();
+        assert!((cfs[0].amount - 1000.0).abs() < 1e-6, "{perf}");
+    }
+}
