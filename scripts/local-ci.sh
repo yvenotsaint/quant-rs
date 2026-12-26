@@ -45,6 +45,9 @@ NO_ORACLE=(--exclude quantlib-sys --exclude ql-parity-tests)
 run_gate "pure-quant dependency boundaries" \
     bash scripts/check-quant-boundaries.sh ${CARGO_EXTRA[@]+"${CARGO_EXTRA[@]}"}
 
+run_gate "clock and lock ban" \
+    bash scripts/check-quant-bans.sh ${CARGO_EXTRA[@]+"${CARGO_EXTRA[@]}"} --locked
+
 # A gate that skips itself reads as a pass, so missing scripts are a failure.
 if [ -f "${CR_SCRIPTS:-}/check-cr-ratchet.py" ] && [ -f "${CR_SCRIPTS:-}/check-conventions.sh" ]; then
     run_gate "CR-RUST-STD clippy ratchet" python3 "$CR_SCRIPTS/check-cr-ratchet.py" \

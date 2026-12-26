@@ -8,3 +8,13 @@ allow-unwrap-in-tests = true
 allow-expect-in-tests = true
 allow-indexing-slicing-in-tests = true
 allow-panic-in-tests = true
+
+# Pricing must be deterministic: no wall clock and no blocking locks in library code.
+# Enforced by scripts/check-quant-bans.sh.
+disallowed-methods = [
+    { path = "std::time::SystemTime::now", reason = "pass the valuation date explicitly" },
+    { path = "std::time::Instant::now", reason = "time the call outside the library" },
+]
+disallowed-types = [
+    { path = "std::sync::Mutex", reason = "keep pricing functions stateless" },
+]
