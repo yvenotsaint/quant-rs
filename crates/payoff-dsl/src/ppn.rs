@@ -21,8 +21,9 @@ pub(crate) fn evaluate_protected_principal_participation(
         return Err(DslError::wrong_product("protected principal participation"));
     };
     let basket = AssetBasket::new(path, *n_assets, custom_weights.as_deref());
-    let upside = (basket.perf(*basket_op, *final_t)? - participation_strike).max(0.0);
-    let raw = notional * (protection_pct + participation_coeff * upside);
+    // Below the strike the redemption follows the basket down until the protection level binds.
+    let move_from_strike = basket.perf(*basket_op, *final_t)? - participation_strike;
+    let raw = notional * (participation_strike + participation_coeff * move_from_strike);
     let capped = cap_pct.map_or(raw, |cap| raw.min(notional * cap));
     let redemption = capped.max(notional * protection_pct);
     Ok(single(*final_t, redemption, ccy))
